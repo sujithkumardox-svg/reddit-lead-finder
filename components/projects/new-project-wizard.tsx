@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { CheckCircle, Globe, LoaderCircle, Sparkles } from "lucide-react";
 
-import { analyzeWebsiteAction, createProjectAction, validateWebsiteAction } from "@/actions/projects";
+import { analyzeDescriptionAction, analyzeWebsiteAction, confirmWebsiteRedirectAction, createProjectAction, validateWebsiteAction, type AnalyzeWebsiteData } from "@/actions/projects";
 import { getProjectScanStatusAction, startProjectScanAction } from "@/actions/scans";
 import { AiOnboardingReview } from "@/components/projects/ai-onboarding-review";
 import { FindingLeadsDialog } from "@/components/projects/finding-leads-dialog";
@@ -27,8 +27,15 @@ import {
 import { Input } from "@/components/ui/input";
 import type { ProjectDraft } from "@/types/project";
 
-type Step = "input" | "analyzing" | "review";
-type WebsiteValidationStatus = "idle" | "invalid" | "validating" | "valid";
+type Step = "input" | "confirm" | "describe" | "analyzing" | "review";
+type WebsiteValidationStatus =
+  | "idle"
+  | "invalid_format"
+  | "domain_not_found"
+  | "unsafe"
+  | "dns_timeout"
+  | "validating"
+  | "valid";
 
 const WEBSITE_VALIDATION_DEBOUNCE_MS = 700;
 
@@ -198,6 +205,9 @@ export function NewProjectWizard() {
   const [validationStatus, setValidationStatus] = useState<WebsiteValidationStatus>("idle");
   const [faviconUrl, setFaviconUrl] = useState<string | null>(null);
   const [validatedWebsiteUrl, setValidatedWebsiteUrl] = useState<string | null>(null);
+  const [redirectPrompt, setRedirectPrompt] = useState<{ submittedUrl: string; nextUrl: string } | null>(null);
+  const [descriptionDraft, setDescriptionDraft] = useState("");
+  const [analysisSource, setAnalysisSource] = useState<"website" | "description">("website");
   const validationRequestRef = useRef(0);
 
   // Input-step favicon: primary (Google) source from `faviconUrl`, with a
@@ -268,7 +278,7 @@ export function NewProjectWizard() {
 
     const timer = setTimeout(() => {
       if (!looksLikeWebsite(trimmed)) {
-        setValidationStatus("invalid");
+        setValidationStatus("invalid_format");
         return;
       }
 
@@ -280,13 +290,17 @@ export function NewProjectWizard() {
         if (validationRequestRef.current !== requestId) return;
 
         if (!result.ok) {
-          setValidationStatus("invalid");
+          if (result.code === "domain_not_found" || result.code === "unsafe" || result.code === "invalid_format") {
+            setValidationStatus(result.code);
+            return;
+          }
+          setValidationStatus("invalid_format");
           return;
         }
 
         setFaviconUrl(result.data.faviconUrl);
         setValidatedWebsiteUrl(result.data.websiteUrl);
-        setValidationStatus("valid");
+        setValidationStatus(result.data.status === "dns_timeout" ? "dns_timeout" : "valid");
       });
     }, WEBSITE_VALIDATION_DEBOUNCE_MS);
 
@@ -401,9 +415,67 @@ export function NewProjectWizard() {
       return;
     }
 
-    setDraft(result.data);
-    setOriginalDraft(result.data);
+    applyAnalysisResult(result.data);
+  }
+
+  function applyAnalysisResult(data: AnalyzeWebsiteData) {
+    setIsAnalyzing(false);
+    if (data.kind === "confirm_redirect") {
+      setRedirectPrompt({ submittedUrl: data.submittedUrl, nextUrl: data.nextUrl });
+      setStep("confirm");
+      return;
+    }
+    if (data.kind === "needs_description") {
+      setValidatedWebsiteUrl(data.submittedUrl);
+      setDescriptionDraft("");
+      setStep("describe");
+      return;
+    }
+    setAnalysisSource(data.source);
+    setDraft(data.draft);
+    setOriginalDraft(data.draft);
     setStep("review");
+  }
+
+  async function handleConfirmRedirect() {
+    if (!redirectPrompt) return;
+    setError(null);
+    setIsAnalyzing(true);
+    setAnalysisSource("website");
+    setStep("analyzing");
+    const result = await confirmWebsiteRedirectAction(redirectPrompt.submittedUrl, redirectPrompt.nextUrl);
+    if (!result.ok) {
+      setError(result.error);
+      setIsAnalyzing(false);
+      setStep("confirm");
+      return;
+    }
+    applyAnalysisResult(result.data);
+  }
+
+  function handleDeclineRedirect() {
+    if (!redirectPrompt) return;
+    setValidatedWebsiteUrl(redirectPrompt.submittedUrl);
+    setDescriptionDraft("");
+    setError(null);
+    setStep("describe");
+  }
+
+  async function handleDescribe(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!validatedWebsiteUrl) return;
+    setError(null);
+    setIsAnalyzing(true);
+    setAnalysisSource("description");
+    setStep("analyzing");
+    const result = await analyzeDescriptionAction(validatedWebsiteUrl, descriptionDraft);
+    if (!result.ok) {
+      setError(result.error);
+      setIsAnalyzing(false);
+      setStep("describe");
+      return;
+    }
+    applyAnalysisResult(result.data);
   }
 
   async function handleCreate() {
@@ -502,9 +574,18 @@ export function NewProjectWizard() {
                   autoFocus
                 />
               </div>
-              {validationStatus === "invalid" && (
-                <p className="text-xs text-rose-400">
-                  Please enter a valid and reachable website
+              {validationStatus === "invalid_format" && (
+                <p className="text-xs text-rose-400">Please enter a valid website URL.</p>
+              )}
+              {validationStatus === "domain_not_found" && (
+                <p className="text-xs text-rose-400">We couldn&apos;t find that domain.</p>
+              )}
+              {validationStatus === "unsafe" && (
+                <p className="text-xs text-rose-400">That website address can&apos;t be used.</p>
+              )}
+              {validationStatus === "dns_timeout" && (
+                <p className="text-xs text-amber-400">
+                  We couldn&apos;t confirm that domain just now. You can still try analyzing it.
                 </p>
               )}
               {validationStatus === "validating" && (
@@ -516,7 +597,7 @@ export function NewProjectWizard() {
               {validationStatus === "valid" && (
                 <p className="flex items-center gap-1.5 text-xs text-emerald-400">
                   <CheckCircle className="size-3.5" />
-                  Website is valid and reachable
+                  Website found
                 </p>
               )}
             </div>
@@ -526,7 +607,7 @@ export function NewProjectWizard() {
             <Button
               type="submit"
               size="lg"
-              disabled={isAnalyzing || validationStatus !== "valid"}
+              disabled={isAnalyzing || (validationStatus !== "valid" && validationStatus !== "dns_timeout")}
               className="mt-2 h-12 w-full rounded-xl bg-orange-500 text-base font-semibold text-white hover:bg-orange-600 active:bg-orange-700"
             >
               {isAnalyzing ? (
@@ -543,7 +624,68 @@ export function NewProjectWizard() {
   }
 
   if (step === "analyzing") {
-    return <AiOnboardingReview />;
+    return <AiOnboardingReview source={analysisSource} />;
+  }
+
+  if (step === "confirm" && redirectPrompt) {
+    const destination = new URL(redirectPrompt.nextUrl).hostname;
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center bg-neutral-950 px-4 py-14 sm:px-6">
+        <div className="w-full max-w-md">
+          <h1 className="text-center text-3xl font-semibold tracking-tight text-white">This domain redirects</h1>
+          <p className="mx-auto mt-4 max-w-sm text-center text-sm leading-relaxed text-neutral-400">
+            {new URL(redirectPrompt.submittedUrl).hostname} redirects to {destination}. Continue only if that
+            destination is your website. We won&apos;t read it until you confirm.
+          </p>
+          <div className="mt-8 flex flex-col gap-3">
+            {error && <AuthMessage variant="error">{error}</AuthMessage>}
+            <Button
+              type="button"
+              size="lg"
+              onClick={() => void handleConfirmRedirect()}
+              className="h-12 w-full rounded-xl bg-orange-500 text-base font-semibold text-white hover:bg-orange-600"
+            >
+              Continue with {destination}
+            </Button>
+            <Button
+              type="button"
+              size="lg"
+              variant="outline"
+              onClick={handleDeclineRedirect}
+              className="h-12 w-full rounded-xl border-white/15 bg-transparent text-white hover:bg-white/5"
+            >
+              Enter a description instead
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (step === "describe" && validatedWebsiteUrl) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center bg-neutral-950 px-4 py-14 sm:px-6">
+        <div className="w-full max-w-md">
+          <h1 className="text-center text-3xl font-semibold tracking-tight text-white">Describe the business</h1>
+          <p className="mx-auto mt-4 max-w-sm text-center text-sm leading-relaxed text-neutral-400">
+            We couldn&apos;t read {new URL(validatedWebsiteUrl).hostname}. Enter a short product or business
+            description and we&apos;ll prepare the project from that text.
+          </p>
+          <form onSubmit={(event) => void handleDescribe(event)} className="mt-8 flex flex-col gap-4">
+            <BusinessDescriptionField value={descriptionDraft} onChange={setDescriptionDraft} />
+            {error && <AuthMessage variant="error">{error}</AuthMessage>}
+            <Button
+              type="submit"
+              size="lg"
+              disabled={!descriptionDraft.trim()}
+              className="h-12 w-full rounded-xl bg-orange-500 text-base font-semibold text-white hover:bg-orange-600"
+            >
+              Continue with this description
+            </Button>
+          </form>
+        </div>
+      </div>
+    );
   }
 
   if (!draft) return null;
@@ -555,8 +697,9 @@ export function NewProjectWizard() {
           Project Details
         </h1>
         <p className="mx-auto mt-3 max-w-md text-sm leading-relaxed text-neutral-400 sm:text-base">
-          We&apos;ve analyzed your website. Please review and update the
-          project details before saving.
+          {analysisSource === "description"
+            ? "These suggestions were generated from the description you entered, because the website could not be read. Please review them before saving."
+            : "We've analyzed your website. Please review and update the project details before saving."}
         </p>
       </div>
 

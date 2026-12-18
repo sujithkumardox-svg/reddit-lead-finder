@@ -4,12 +4,19 @@ import { google } from "@ai-sdk/google";
 import { generateObject } from "ai";
 import { z } from "zod";
 
-import { fetchWebsiteContent } from "@/lib/ai/fetch-website-content";
+import {
+  isUsablePageContent,
+  type RedirectHop,
+  type WebsiteContent,
+} from "@/lib/ai/fetch-website-content";
 import type { WebsiteAnalysis } from "@/types/project";
 
 const AI_MODEL = process.env.AI_MODEL || "gemini-3.5-flash";
 
-const websiteAnalysisSchema = z.object({
+export const WEBSITE_ANALYSIS_SYSTEM_PROMPT =
+  "You are a market research assistant for a Reddit lead-generation tool. Given a website's content, infer what the business does and generate structured data used to find potential customers discussing related problems on Reddit. Be specific to this business, not generic. Respond only with data grounded in the provided content.";
+
+export const websiteAnalysisSchema = z.object({
   description: z
     .string()
     .describe(
@@ -47,17 +54,59 @@ const websiteAnalysisSchema = z.object({
     ),
 });
 
+export type WebsiteAnalysisSource = {
+  submittedUrl: string;
+  finalUrl: string;
+  chain: RedirectHop[];
+  content: WebsiteContent;
+};
+
 /**
- * Fetches the given website and asks the AI model to analyze it, producing
- * both the fields users see/edit and the fields that stay hidden forever
- * (hidden keyword variations, hidden subreddits) for later use by the
- * Reddit scanning engine.
+ * Runs the existing onboarding generator on usable page text. The system
+ * prompt and schema are unchanged. Empty, title-only, and challenge text
+ * never reach the model.
  */
-export async function analyzeWebsite(url: string): Promise<WebsiteAnalysis> {
-  const content = await fetchWebsiteContent(url);
+export async function analyzeFetchedWebsite(source: WebsiteAnalysisSource): Promise<WebsiteAnalysis> {
+  if (!isUsablePageContent(source.content)) {
+    throw new Error("Website content is not usable.");
+  }
+
+  const hops = source.chain
+    .filter((hop) => hop.location)
+    .map((hop) => `${hop.url} -> ${hop.location}`)
+    .join("\n");
+  const prompt = [
+    `Submitted URL: ${source.submittedUrl}`,
+    `Final URL: ${source.finalUrl}`,
+    hops ? `Redirects:\n${hops}` : "Redirects: none",
+    contentPrompt(source.submittedUrl, source.content),
+  ].join("\n\n");
+
+  return generateWebsiteAnalysis(prompt);
+}
+
+/**
+ * Same generator, with the customer's description as the only source text.
+ */
+export async function analyzeCustomerDescription(
+  submittedUrl: string,
+  description: string,
+): Promise<WebsiteAnalysis> {
+  const text = description.trim();
+  if (!text) throw new Error("Business description can't be empty.");
 
   const prompt = [
-    `Website URL: ${url}`,
+    "Source: customer-provided description. No website page was fetched.",
+    `Submitted URL: ${submittedUrl}`,
+    [`Website URL: ${submittedUrl}`, `Page content:\n${text}`].join("\n\n"),
+  ].join("\n\n");
+
+  return generateWebsiteAnalysis(prompt);
+}
+
+function contentPrompt(submittedUrl: string, content: WebsiteContent): string {
+  return [
+    `Website URL: ${submittedUrl}`,
     content.title && `Page title: ${content.title}`,
     content.metaDescription && `Meta description: ${content.metaDescription}`,
     content.headings.length > 0 && `Headings: ${content.headings.join(" | ")}`,
@@ -65,12 +114,13 @@ export async function analyzeWebsite(url: string): Promise<WebsiteAnalysis> {
   ]
     .filter(Boolean)
     .join("\n\n");
+}
 
+async function generateWebsiteAnalysis(prompt: string): Promise<WebsiteAnalysis> {
   const { object } = await generateObject({
     model: google(AI_MODEL),
     schema: websiteAnalysisSchema,
-    system:
-      "You are a market research assistant for a Reddit lead-generation tool. Given a website's content, infer what the business does and generate structured data used to find potential customers discussing related problems on Reddit. Be specific to this business, not generic. Respond only with data grounded in the provided content.",
+    system: WEBSITE_ANALYSIS_SYSTEM_PROMPT,
     prompt,
   });
 

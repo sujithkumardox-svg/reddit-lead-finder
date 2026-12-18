@@ -30,7 +30,7 @@ const DOTS_GLOW_STYLE = {
  * trailing dots on the status text animate, continuously and forever; the
  * "Analyzing website" text itself never changes.
  */
-export function AiOnboardingReview() {
+export function AiOnboardingReview({ source = "website" }: { source?: "website" | "description" }) {
   const [dotFrameIndex, setDotFrameIndex] = useState(0);
 
   useEffect(() => {
@@ -48,10 +48,9 @@ export function AiOnboardingReview() {
           Preparing your project
         </h1>
         <p className="mx-auto mt-4 max-w-md text-sm leading-relaxed text-neutral-400 sm:text-base">
-          We&apos;re analyzing your website, understanding your business,
-          identifying relevant competitors, understanding your ideal
-          customers, and preparing everything needed to find high‑quality
-          Reddit leads.
+          {source === "description"
+            ? "We're using the description you entered to understand your business, identify relevant competitors, understand your ideal customers, and prepare everything needed to find high‑quality Reddit leads."
+            : "We're analyzing your website, understanding your business, identifying relevant competitors, understanding your ideal customers, and preparing everything needed to find high‑quality Reddit leads."}
         </p>
 
         <div
@@ -60,7 +59,7 @@ export function AiOnboardingReview() {
         />
 
         <p className="mt-6 text-lg font-medium text-white">
-          Analyzing website
+          {source === "description" ? "Preparing your project" : "Analyzing website"}
           <span
             className="ml-1 inline-block w-9 text-left tracking-[0.35em] text-orange-500"
             style={DOTS_GLOW_STYLE}
