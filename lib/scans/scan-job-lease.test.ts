@@ -71,6 +71,20 @@ describe("atomic claim eligibility", () => {
     expect(isScanJobClaimEligible(job({ status: "failed" }), NOW)).toBe(false);
     expect(isScanJobClaimEligible(job({ status: "needs_investigation" }), NOW)).toBe(false);
   });
+
+  it("does not reclaim a delayed retry before next_attempt_at", () => {
+    expect(
+      isScanJobClaimEligible(
+        job({
+          status: "leased",
+          nextAttemptAt: "2026-12-23T12:10:00.000Z",
+          leaseToken: "lease-1",
+          leaseExpiresAt: "2026-12-23T11:59:00.000Z",
+        }),
+        NOW,
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("lease-token fencing", () => {

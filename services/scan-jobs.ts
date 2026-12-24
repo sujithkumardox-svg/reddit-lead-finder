@@ -302,6 +302,27 @@ export async function listClaimableScanJobIds(
     .filter((id): id is string => typeof id === "string" && id !== "");
 }
 
+export async function listScanJobsForProject(
+  client: SupabaseClient,
+  projectId: string,
+): Promise<ScanJobRow[]> {
+  const { data, error } = await client
+    .from("scan_jobs")
+    .select(SCAN_JOB_COLUMNS)
+    .eq("project_id", projectId)
+    .order("initiated_at", { ascending: false });
+
+  if (error) {
+    throwDatabaseError(
+      "listScanJobsForProject Supabase error:",
+      error,
+      "Failed to load scan jobs for this project.",
+    );
+  }
+
+  return ((data ?? []) as ScanJobRecord[]).map(mapRowToScanJob);
+}
+
 export async function getUnfinishedScanJob(
   client: SupabaseClient,
   projectId: string,

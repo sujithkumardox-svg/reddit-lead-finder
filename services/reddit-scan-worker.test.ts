@@ -396,4 +396,115 @@ describe("processClaimedScanJob", () => {
     expect(provider.startRun).toHaveBeenCalledTimes(1);
     expect(provider.getRun).not.toHaveBeenCalled();
   });
+
+  it("stops an initial scan after 2 failed Actor attempts and stores the approved message", async () => {
+    const startRun = vi
+      .fn()
+      .mockResolvedValueOnce({ runId: "run-1", datasetId: "dataset-1", status: "READY" })
+      .mockResolvedValueOnce({ runId: "run-2", datasetId: "dataset-2", status: "READY" });
+    const getRun = vi.fn().mockResolvedValue({
+      runId: "run-x",
+      datasetId: "dataset-x",
+      status: "FAILED",
+    });
+    provider = createProvider({ startRun, getRun });
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(startRun).toHaveBeenCalledTimes(2);
+    expect(result.status).toBe("failed");
+    expect(current.customerMessage).toBe(
+      "We couldn't complete your initial scan. We're experiencing a temporary issue while scanning Reddit. Please try again later.",
+    );
+  });
+
+  it("stops a daily scan after 5 failed Actor attempts and stores the approved message", async () => {
+    current = job({
+      scanKind: "daily",
+      searchTime: "day",
+      maxAttempts: 5,
+      maxChargeUsd: 0.25,
+      scheduledFor: "2026-12-24T06:00:00.000Z",
+      attemptCount: 4,
+      status: "leased",
+    });
+    const startRun = vi.fn().mockResolvedValue({
+      runId: "run-5",
+      datasetId: "dataset-5",
+      status: "READY",
+    });
+    provider = createProvider({
+      startRun,
+      getRun: vi.fn().mockResolvedValue({
+        runId: "run-5",
+        datasetId: "dataset-5",
+        status: "FAILED",
+      }),
+    });
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(startRun).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe("failed");
+    expect(current.customerMessage).toBe(
+      "We encountered a temporary issue while collecting new Reddit leads. We'll continue with your next scheduled scan. Your existing leads are safe.",
+    );
+  });
+
+  it("schedules the second daily retry 10 minutes later in UTC", async () => {
+    current = job({
+      scanKind: "daily",
+      searchTime: "day",
+      maxAttempts: 5,
+      maxChargeUsd: 0.25,
+      scheduledFor: "2026-12-24T06:00:00.000Z",
+    });
+    const startRun = vi
+      .fn()
+      .mockResolvedValueOnce({ runId: "run-1", datasetId: "dataset-1", status: "READY" })
+      .mockResolvedValueOnce({ runId: "run-2", datasetId: "dataset-2", status: "READY" });
+    const getRun = vi.fn().mockResolvedValue({
+      runId: "run-x",
+      datasetId: "dataset-x",
+      status: "FAILED",
+    });
+    provider = createProvider({ startRun, getRun });
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(startRun).toHaveBeenCalledTimes(2);
+    expect(result.status).toBe("leased");
+    expect(current.nextAttemptAt).toBe("2026-12-24T06:10:00.000Z");
+    expect(current.apifyRunId).toBeNull();
+  });
+
+  it("does not start another Actor run when dataset retrieval fails", async () => {
+    provider = createProvider({
+      listDatasetPage: vi.fn().mockRejectedValue(new Error("dataset page unavailable")),
+    });
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(result.status).not.toBe("succeeded");
+    expect(provider.startRun).toHaveBeenCalledTimes(1);
+    expect(current.apifyRunId).toBe("run-1");
+    expect(prepareScanJobActorRetry).not.toHaveBeenCalled();
+  });
+
+  it("does not exceed the Actor attempt limit during recovery", async () => {
+    current = job({
+      attemptCount: 2,
+      maxAttempts: 2,
+      apifyRunId: null,
+      actorStartRequestedAt: null,
+    });
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(provider.startRun).not.toHaveBeenCalled();
+    expect(result.status).toBe("failed");
+    expect(current.customerMessage).toBe(
+      "We couldn't complete your initial scan. We're experiencing a temporary issue while scanning Reddit. Please try again later.",
+    );
+  });
 });

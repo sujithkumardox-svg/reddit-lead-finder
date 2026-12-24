@@ -12,7 +12,8 @@ import type { DurableRedditScanProvider } from "@/lib/reddit/providers/reddit-po
 import { DEFAULT_SCAN_JOB_LEASE_MS } from "@/lib/scans/scan-job-config";
 import { canResumeKnownActorRun } from "@/lib/scans/scan-job-lease";
 import {
-  nextActorAttemptDelayMs,
+  canStartAnotherActorAttempt,
+  nextActorAttemptAt,
   scanFailureCustomerMessage,
 } from "@/lib/scans/scan-job-retry";
 import { validateScanJobSearchSnapshot } from "@/lib/scans/scan-job-snapshot";
@@ -345,18 +346,21 @@ async function failOrRetryAttempt(
     }),
   });
 
-  if (current.attemptCount < current.maxAttempts && current.leaseToken) {
+  if (
+    canStartAnotherActorAttempt(current.attemptCount, current.maxAttempts) &&
+    current.leaseToken
+  ) {
     current = await prepareScanJobActorRetry(deps.client, {
       jobId: current.id,
       leaseToken: current.leaseToken,
     });
-    const delayMs = nextActorAttemptDelayMs(current.scanKind, job.attemptCount);
     return updateJob(deps, current, {
       status: "leased",
       datasetOffset: 0,
       datasetItemsSeen: 0,
-      nextAttemptAt: new Date(nowDate(deps).getTime() + delayMs).toISOString(),
+      nextAttemptAt: nextActorAttemptAt(nowDate(deps), current.scanKind, job.attemptCount),
       lastError,
+      customerMessage: null,
     });
   }
 
@@ -364,7 +368,7 @@ async function failOrRetryAttempt(
     status: "failed",
     completedAt: finishedAt,
     lastError,
-    customerMessage: scanFailureCustomerMessage(current.scanKind),
+    customerMessage: current.customerMessage ?? scanFailureCustomerMessage(current.scanKind),
   });
 }
 
@@ -420,6 +424,16 @@ export async function processClaimedScanJob(
         } catch (error) {
           const message = error instanceof Error ? error.message : "The scan job snapshot is invalid.";
           job = await investigate(deps, job, message);
+          return { jobId: job.id, status: job.status };
+        }
+        if (!canStartAnotherActorAttempt(job.attemptCount, job.maxAttempts)) {
+          job = await updateJob(deps, job, {
+            status: "failed",
+            completedAt: nowDate(deps).toISOString(),
+            lastError: "The maximum number of Actor attempts has already been reached.",
+            customerMessage:
+              job.customerMessage ?? scanFailureCustomerMessage(job.scanKind),
+          });
           return { jobId: job.id, status: job.status };
         }
         job = await startNewActorAttempt(deps, job);
