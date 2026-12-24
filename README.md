@@ -31,6 +31,21 @@ Copy `.env.local` and set the following:
 | `REDDIT_CLIENT_ID` | Yes (for scanning) | Server-only. Reddit app client id, used by the Reddit Scanner to authenticate with Reddit's API. |
 | `REDDIT_CLIENT_SECRET` | Yes (for scanning) | Server-only. Reddit app client secret. Never expose this with a `NEXT_PUBLIC_` prefix. |
 | `REDDIT_USER_AGENT` | Yes (for scanning) | Server-only. User agent string sent with every Reddit API request (Reddit requires a descriptive, unique user agent), e.g. `RedditLeadFinder/1.0 (by u/your-username)`. |
+| `APIFY_TOKEN` | Yes (for the scan worker) | Server-only. Apify token used by `harshmaur/reddit-scraper`. |
+| `SUPABASE_SERVICE_ROLE_KEY` | Yes (for the scan worker) | Server-only. Used only by the background worker. Never expose this with a `NEXT_PUBLIC_` prefix. |
+| `APIFY_INITIAL_SCAN_MAX_COST_USD` | No | Initial-scan Actor charge cap. Defaults to `0.40`. |
+| `APIFY_DAILY_SCAN_MAX_COST_USD` | No | Daily-scan Actor charge cap. Defaults to `0.25`. |
+| `REDDIT_SEARCH_SORT` | No | `relevance` or `new`. Defaults to `relevance`. |
+
+## Scan worker
+
+The durable Apify worker is a separate Node process:
+
+```bash
+npm run worker:scan
+```
+
+It claims `scan_jobs`, starts or resumes one Harsh Maur Actor run, and writes raw posts to `scraped_reddit_posts`. It is hosting-agnostic and can run on Railway.
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 

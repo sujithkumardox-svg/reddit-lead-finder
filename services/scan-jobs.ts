@@ -28,7 +28,10 @@ import type {
   ScanJobSearchTime,
   ScanJobStatus,
 } from "@/types/scan-jobs";
-import { SCAN_JOB_TERMINAL_STATUSES } from "@/types/scan-jobs";
+import {
+  SCAN_JOB_CLAIMABLE_STATUSES,
+  SCAN_JOB_TERMINAL_STATUSES,
+} from "@/types/scan-jobs";
 
 /**
  * Data access layer for `public.scan_jobs`. This is the only module
@@ -261,6 +264,42 @@ async function assertOwnedSyncLog(
       "sync_log_mismatch",
     );
   }
+}
+
+/**
+ * Lists jobs a worker may try to claim. The later `claim_scan_job` RPC is
+ * still the atomic claim; this query only finds candidates.
+ */
+export async function listClaimableScanJobIds(
+  client: SupabaseClient,
+  input?: {
+    now?: Date;
+    limit?: number;
+  },
+): Promise<string[]> {
+  const nowIso = (input?.now ?? new Date()).toISOString();
+  const limit = Math.max(1, input?.limit ?? 10);
+
+  const { data, error } = await client
+    .from("scan_jobs")
+    .select("id")
+    .in("status", [...SCAN_JOB_CLAIMABLE_STATUSES])
+    .lte("next_attempt_at", nowIso)
+    .or(`lease_token.is.null,lease_expires_at.lt.${nowIso}`)
+    .order("initiated_at", { ascending: true })
+    .limit(limit);
+
+  if (error) {
+    throwDatabaseError(
+      "listClaimableScanJobIds Supabase error:",
+      error,
+      "Failed to list claimable scan jobs.",
+    );
+  }
+
+  return (data ?? [])
+    .map((row) => (row as { id?: unknown }).id)
+    .filter((id): id is string => typeof id === "string" && id !== "");
 }
 
 export async function getUnfinishedScanJob(

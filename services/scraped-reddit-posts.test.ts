@@ -1,0 +1,165 @@
+import { describe, expect, it } from "vitest";
+
+import type { SupabaseClient } from "@supabase/supabase-js";
+
+import type { ScrapedRedditPostWrite } from "@/lib/scans/scraped-reddit-post-mapper";
+import { persistScrapedRedditPosts } from "@/services/scraped-reddit-posts";
+
+type Row = Record<string, unknown>;
+
+function post(overrides: Partial<ScrapedRedditPostWrite> = {}): ScrapedRedditPostWrite {
+  return {
+    projectId: "project-1",
+    userId: "user-1",
+    redditItemId: "t3_abc123",
+    redditPostId: "t3_abc123",
+    itemType: "post",
+    parentPostId: null,
+    subreddit: "SaaS",
+    title: "Looking for a lead tool",
+    body: "Any recommendations?",
+    author: "some_user",
+    authorId: "t2_someuser",
+    url: "https://www.reddit.com/r/SaaS/comments/abc123/looking/",
+    permalink: "https://www.reddit.com/r/SaaS/comments/abc123/looking/",
+    score: 12,
+    numComments: 4,
+    itemCreatedAt: "2026-12-22T10:00:00.000Z",
+    processingHoldReason: null,
+    firstScanJobId: "job-1",
+    lastScanJobId: "job-1",
+    ...overrides,
+  };
+}
+
+function createMemoryClient(seed: Row[] = []): { client: SupabaseClient; rows: Row[] } {
+  const rows = [...seed];
+
+  function from() {
+    const filters: Array<(row: Row) => boolean> = [];
+    let action: "select" | "insert" | "update" = "select";
+    let payload: Row | Row[] | null = null;
+    let inIds: string[] | null = null;
+
+    const chain: Record<string, unknown> = {
+      select: () => chain,
+      insert: (value: Row | Row[]) => {
+        action = "insert";
+        payload = value;
+        return chain;
+      },
+      update: (value: Row) => {
+        action = "update";
+        payload = value;
+        return chain;
+      },
+      eq: (column: string, value: unknown) => {
+        filters.push((row) => row[column] === value);
+        return chain;
+      },
+      in: (column: string, values: string[]) => {
+        inIds = values;
+        filters.push((row) => values.includes(String(row[column])));
+        return chain;
+      },
+      then: undefined,
+    };
+
+    const execute = async () => {
+      if (action === "insert" && payload) {
+        const incoming = Array.isArray(payload) ? payload : [payload];
+        for (const row of incoming) {
+          const duplicate = rows.find(
+            (existing) =>
+              existing.project_id === row.project_id &&
+              existing.reddit_item_id === row.reddit_item_id,
+          );
+          if (duplicate) {
+            return {
+              data: null,
+              error: { code: "23505", message: "duplicate key" },
+            };
+          }
+          rows.push({ id: `post-${rows.length + 1}`, ...row });
+        }
+        return { data: incoming, error: null };
+      }
+
+      const matched = rows.filter((row) => filters.every((filter) => filter(row)));
+      if (action === "update" && payload && !Array.isArray(payload)) {
+        for (const row of matched) {
+          Object.assign(row, payload);
+        }
+        return { data: matched, error: null };
+      }
+
+      return { data: matched, error: null };
+    };
+
+    chain.then = (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) =>
+      execute().then(resolve, reject);
+
+    void inIds;
+    return chain;
+  }
+
+  return {
+    client: { from } as unknown as SupabaseClient,
+    rows,
+  };
+}
+
+describe("persistScrapedRedditPosts", () => {
+  it("inserts new posts for the claimed project", async () => {
+    const memory = createMemoryClient();
+    const result = await persistScrapedRedditPosts(memory.client, {
+      projectId: "project-1",
+      userId: "user-1",
+      posts: [post()],
+      seenAt: "2026-12-24T06:00:00.000Z",
+    });
+
+    expect(result).toEqual({ insertedCount: 1, duplicateCount: 0, heldCount: 0 });
+    expect(memory.rows).toHaveLength(1);
+    expect(memory.rows[0].reddit_item_id).toBe("t3_abc123");
+    expect(memory.rows[0].reddit_post_id).toBe("t3_abc123");
+  });
+
+  it("updates last-seen metadata for a duplicate project post instead of inserting again", async () => {
+    const memory = createMemoryClient([
+      {
+        project_id: "project-1",
+        user_id: "user-1",
+        reddit_item_id: "t3_abc123",
+        first_scan_job_id: "job-0",
+        last_scan_job_id: "job-0",
+        last_seen_at: "2026-12-20T00:00:00.000Z",
+      },
+    ]);
+
+    const result = await persistScrapedRedditPosts(memory.client, {
+      projectId: "project-1",
+      userId: "user-1",
+      posts: [post({ lastScanJobId: "job-2" })],
+      seenAt: "2026-12-24T06:00:00.000Z",
+    });
+
+    expect(result.insertedCount).toBe(0);
+    expect(result.duplicateCount).toBe(1);
+    expect(memory.rows).toHaveLength(1);
+    expect(memory.rows[0].first_scan_job_id).toBe("job-0");
+    expect(memory.rows[0].last_scan_job_id).toBe("job-2");
+    expect(memory.rows[0].last_seen_at).toBe("2026-12-24T06:00:00.000Z");
+  });
+
+  it("rejects posts that do not belong to the claimed job", async () => {
+    const memory = createMemoryClient();
+    await expect(
+      persistScrapedRedditPosts(memory.client, {
+        projectId: "project-1",
+        userId: "user-1",
+        posts: [post({ projectId: "project-2" })],
+      }),
+    ).rejects.toThrow(/claimed job project and user/);
+  });
+});
