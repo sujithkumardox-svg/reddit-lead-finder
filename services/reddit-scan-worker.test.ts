@@ -41,7 +41,18 @@ vi.mock("@/services/scraped-reddit-posts", () => ({
   persistScrapedRedditPosts,
 }));
 
+vi.mock("@/services/scraped-reddit-phase7-handoff", () => ({
+  handoffScanJobPostsToPhase7: vi.fn().mockResolvedValue({
+    eligibleCount: 0,
+    handedOffCount: 0,
+  }),
+  recoverPendingScrapedPostHandoffs: vi.fn().mockResolvedValue(0),
+}));
+
+import { handoffScanJobPostsToPhase7 } from "@/services/scraped-reddit-phase7-handoff";
 import { processClaimedScanJob } from "@/services/reddit-scan-worker";
+
+const mockedHandoff = vi.mocked(handoffScanJobPostsToPhase7);
 
 function numbered(prefix: string, count: number): string[] {
   return Array.from({ length: count }, (_, index) => `${prefix}-${index + 1}`);
@@ -175,6 +186,8 @@ describe("processClaimedScanJob", () => {
       duplicateCount: 0,
       heldCount: 0,
     });
+    mockedHandoff.mockReset();
+    mockedHandoff.mockResolvedValue({ eligibleCount: 1, handedOffCount: 1 });
     recordActorStartRequested.mockReset();
     updateScanJobWithLease.mockReset();
     heartbeatScanJob.mockReset();
@@ -257,6 +270,7 @@ describe("processClaimedScanJob", () => {
     expect(listDatasetPage).toHaveBeenNthCalledWith(2, "dataset-1", 1000, 1000);
     expect(result.status).toBe("succeeded");
     expect(current.postsPersisted).toBe(1001);
+    expect(mockedHandoff).toHaveBeenCalledTimes(1);
   });
 
   it("resumes a saved Run ID and Dataset ID without starting another paid run", async () => {
@@ -323,6 +337,17 @@ describe("processClaimedScanJob", () => {
     expect(provider.startRun).toHaveBeenCalledTimes(1);
     expect(current.apifyRunId).toBe("run-1");
     expect(current.lastError).toMatch(/database unavailable/);
+    expect(mockedHandoff).not.toHaveBeenCalled();
+  });
+
+  it("marks the scan succeeded after durable persistence even if Phase 7 handoff is interrupted", async () => {
+    mockedHandoff.mockRejectedValue(new Error("phase 7 handoff interrupted"));
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(result.status).toBe("succeeded");
+    expect(mockedHandoff).toHaveBeenCalledTimes(1);
+    expect(provider.startRun).toHaveBeenCalledTimes(1);
   });
 
   it("retries a FAILED Actor attempt without reusing the failed Run ID", async () => {

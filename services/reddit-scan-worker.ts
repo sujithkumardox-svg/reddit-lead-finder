@@ -30,6 +30,10 @@ import {
   ScanJobError,
   updateScanJobWithLease,
 } from "@/services/scan-jobs";
+import {
+  handoffScanJobPostsToPhase7,
+  recoverPendingScrapedPostHandoffs,
+} from "@/services/scraped-reddit-phase7-handoff";
 import { persistScrapedRedditPosts } from "@/services/scraped-reddit-posts";
 import type { ScanJobAttemptHistoryEntry, ScanJobRow } from "@/types/scan-jobs";
 
@@ -45,6 +49,8 @@ export type RedditScanWorkerDeps = {
   leaseDurationMs?: number;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
+  handoffEligiblePosts?: (job: ScanJobRow) => Promise<void>;
+  recoverPendingHandoffs?: () => Promise<number>;
 };
 
 export type ProcessScanJobResult = {
@@ -292,6 +298,17 @@ async function persistDataset(
   }
 }
 
+async function handoffPersistedPosts(
+  deps: RedditScanWorkerDeps,
+  job: ScanJobRow,
+): Promise<void> {
+  if (deps.handoffEligiblePosts) {
+    await deps.handoffEligiblePosts(job);
+    return;
+  }
+  await handoffScanJobPostsToPhase7(deps.client, job);
+}
+
 async function completeSucceeded(
   deps: RedditScanWorkerDeps,
   job: ScanJobRow,
@@ -435,6 +452,16 @@ export async function processClaimedScanJob(
 
         job = await persistDataset(deps, job, terminal.datasetId);
         job = await completeSucceeded(deps, job);
+        try {
+          await handoffPersistedPosts(deps, job);
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : "Phase 7 handoff did not finish.";
+          console.error(
+            `[reddit-scan-worker] Scan job ${job.id} succeeded, but Phase 7 handoff is still pending:`,
+            message,
+          );
+        }
         return { jobId: job.id, status: job.status };
       }
 
@@ -539,7 +566,12 @@ export async function runRedditScanWorkerLoop(
   while (!options?.shouldStop?.()) {
     const result = await claimAndProcessNextScanJob(deps);
     if (!result) {
-      await sleep(pollIntervalMs);
+      const recovered = deps.recoverPendingHandoffs
+        ? await deps.recoverPendingHandoffs()
+        : await recoverPendingScrapedPostHandoffs(deps.client);
+      if (recovered === 0) {
+        await sleep(pollIntervalMs);
+      }
     }
   }
 }

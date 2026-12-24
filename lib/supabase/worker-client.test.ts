@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { createWorkerSupabaseClient } from "@/lib/supabase/worker-client";
+import {
+  createWorkerSupabaseClient,
+  getWorkerSupabaseClient,
+  runWithWorkerSupabaseClient,
+} from "@/lib/supabase/worker-client";
 
 const originalUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const originalKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -36,5 +40,18 @@ describe("createWorkerSupabaseClient", () => {
     } catch (error) {
       expect(String(error)).not.toContain("service-role-secret");
     }
+  });
+});
+
+describe("runWithWorkerSupabaseClient", () => {
+  it("exposes the worker client only inside the worker context", async () => {
+    const client = { from: () => undefined } as never;
+    expect(getWorkerSupabaseClient()).toBeNull();
+
+    await runWithWorkerSupabaseClient(client, async () => {
+      expect(getWorkerSupabaseClient()).toBe(client);
+    });
+
+    expect(getWorkerSupabaseClient()).toBeNull();
   });
 });

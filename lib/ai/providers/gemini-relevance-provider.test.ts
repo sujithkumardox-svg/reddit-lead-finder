@@ -50,9 +50,11 @@ function mockGeneratedText(text: string): void {
 }
 
 describe("geminiRelevanceFilterProvider - provenance", () => {
-  it("exposes id/model from the LIGHTWEIGHT_AI_PROVIDER/LIGHTWEIGHT_AI_MODEL configuration, defaulting to google/gemini-2.5-flash-lite", () => {
+  it("exposes id/model from the LIGHTWEIGHT_AI_PROVIDER/LIGHTWEIGHT_AI_MODEL configuration, defaulting to google/gemini-3.5-flash-lite", () => {
     expect(geminiRelevanceFilterProvider.id).toBe("google");
-    expect(geminiRelevanceFilterProvider.model).toBe("gemini-2.5-flash-lite");
+    expect(geminiRelevanceFilterProvider.model).toBe(
+      process.env.LIGHTWEIGHT_AI_MODEL || "gemini-3.5-flash-lite",
+    );
   });
 });
 

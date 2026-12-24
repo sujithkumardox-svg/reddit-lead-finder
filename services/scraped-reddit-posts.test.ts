@@ -3,7 +3,12 @@ import { describe, expect, it } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import type { ScrapedRedditPostWrite } from "@/lib/scans/scraped-reddit-post-mapper";
-import { persistScrapedRedditPosts } from "@/services/scraped-reddit-posts";
+import {
+  isEligibleForPhase7,
+  mapScrapedRedditPostToRedditPostItem,
+  persistScrapedRedditPosts,
+} from "@/services/scraped-reddit-posts";
+import type { ScrapedRedditPostRow } from "@/types/scraped-reddit-posts";
 
 type Row = Record<string, unknown>;
 
@@ -161,5 +166,65 @@ describe("persistScrapedRedditPosts", () => {
         posts: [post({ projectId: "project-2" })],
       }),
     ).rejects.toThrow(/claimed job project and user/);
+  });
+});
+
+function rawRow(overrides: Partial<ScrapedRedditPostRow> = {}): ScrapedRedditPostRow {
+  return {
+    id: "raw-1",
+    projectId: "project-1",
+    userId: "user-1",
+    redditItemId: "t3_abc123",
+    redditPostId: "t3_abc123",
+    itemType: "post",
+    parentPostId: null,
+    subreddit: "SaaS",
+    title: "Looking for a lead tool",
+    body: "Any recommendations?",
+    author: "some_user",
+    authorId: "t2_someuser",
+    url: "https://www.reddit.com/r/SaaS/comments/abc123/looking/",
+    permalink: "https://www.reddit.com/r/SaaS/comments/abc123/looking/",
+    score: 12,
+    numComments: 4,
+    itemCreatedAt: "2026-12-22T10:00:00.000Z",
+    processingHoldReason: null,
+    firstScanJobId: "job-1",
+    lastScanJobId: "job-1",
+    firstSeenAt: "2026-12-24T06:00:00.000Z",
+    lastSeenAt: "2026-12-24T06:00:00.000Z",
+    createdAt: "2026-12-24T06:00:00.000Z",
+    updatedAt: "2026-12-24T06:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("Phase 7 eligibility for scraped posts", () => {
+  it("maps an eligible raw post onto the existing RedditPostItem shape", () => {
+    expect(mapScrapedRedditPostToRedditPostItem(rawRow())).toMatchObject({
+      id: "t3_abc123",
+      score: 12,
+      numComments: 4,
+      createdAt: "2026-12-22T10:00:00.000Z",
+    });
+  });
+
+  it("excludes held posts from Phase 7", () => {
+    const held = rawRow({
+      itemCreatedAt: null,
+      processingHoldReason: "missing_created_at",
+    });
+    expect(isEligibleForPhase7(held)).toBe(false);
+    expect(() => mapScrapedRedditPostToRedditPostItem(held)).toThrow(/cannot enter Phase 7/);
+  });
+
+  it("keeps posts with null score or comment count eligible when they are not held", () => {
+    const missingScore = rawRow({ score: null, processingHoldReason: null });
+    const missingComments = rawRow({ numComments: null, processingHoldReason: null });
+
+    expect(isEligibleForPhase7(missingScore)).toBe(true);
+    expect(isEligibleForPhase7(missingComments)).toBe(true);
+    expect(mapScrapedRedditPostToRedditPostItem(missingScore).id).toBe("t3_abc123");
+    expect(mapScrapedRedditPostToRedditPostItem(missingComments).id).toBe("t3_abc123");
   });
 });

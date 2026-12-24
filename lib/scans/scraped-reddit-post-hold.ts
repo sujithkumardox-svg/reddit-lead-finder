@@ -59,13 +59,9 @@ export function evaluateScrapedRedditPostHold(
   let processingHoldReason: ScrapedRedditPostHoldReason | null = null;
   if (itemCreatedAt == null) {
     processingHoldReason = "missing_created_at";
-  } else if (scoreValue === null) {
-    processingHoldReason = "missing_score";
   } else if (scoreValue === "invalid") {
     processingHoldReason = "invalid_score";
-  } else if (commentValue === null) {
-    processingHoldReason = "missing_num_comments";
-  } else if (commentValue === "invalid" || commentValue < 0) {
+  } else if (commentValue === "invalid" || (typeof commentValue === "number" && commentValue < 0)) {
     processingHoldReason = "invalid_num_comments";
   }
 

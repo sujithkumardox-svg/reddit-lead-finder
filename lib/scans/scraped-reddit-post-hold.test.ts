@@ -33,17 +33,17 @@ describe("evaluateScrapedRedditPostHold", () => {
     expect(decision.processingHoldReason).toBeNull();
   });
 
-  it("holds a post when score or comment count is missing instead of writing zero", () => {
+  it("keeps a post eligible when score or comment count is missing and does not write zero", () => {
     const missingScore = evaluateScrapedRedditPostHold({ ...completePost, score: null });
     expect(missingScore.score).toBeNull();
-    expect(missingScore.processingHoldReason).toBe("missing_score");
+    expect(missingScore.processingHoldReason).toBeNull();
 
     const missingComments = evaluateScrapedRedditPostHold({
       ...completePost,
       numComments: undefined,
     });
     expect(missingComments.numComments).toBeNull();
-    expect(missingComments.processingHoldReason).toBe("missing_num_comments");
+    expect(missingComments.processingHoldReason).toBeNull();
   });
 
   it("holds a post when creation time is missing or unparseable and does not invent a timestamp", () => {

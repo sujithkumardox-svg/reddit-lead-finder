@@ -1,5 +1,8 @@
 import { createDurableRedditScanProvider } from "@/lib/reddit/providers/create-reddit-post-search-provider";
-import { createWorkerSupabaseClient } from "@/lib/supabase/worker-client";
+import {
+  createWorkerSupabaseClient,
+  runWithWorkerSupabaseClient,
+} from "@/lib/supabase/worker-client";
 import { runRedditScanWorkerLoop } from "@/services/reddit-scan-worker";
 
 function readLeaseOwner(): string {
@@ -23,16 +26,18 @@ async function main(): Promise<void> {
 
   console.info("Reddit scan worker started.", { leaseOwner: readLeaseOwner() });
 
-  await runRedditScanWorkerLoop(
-    {
-      client,
-      provider,
-      leaseOwner: readLeaseOwner(),
-    },
-    {
-      pollIntervalMs: Number(process.env.SCAN_WORKER_POLL_MS ?? 5000),
-      shouldStop: () => stopping,
-    },
+  await runWithWorkerSupabaseClient(client, () =>
+    runRedditScanWorkerLoop(
+      {
+        client,
+        provider,
+        leaseOwner: readLeaseOwner(),
+      },
+      {
+        pollIntervalMs: Number(process.env.SCAN_WORKER_POLL_MS ?? 5000),
+        shouldStop: () => stopping,
+      },
+    ),
   );
 
   console.info("Reddit scan worker stopped.");

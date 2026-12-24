@@ -3,8 +3,14 @@ import { cookies } from "next/headers";
 
 import { getSupabaseEnv } from "@/lib/supabase/env";
 import { getOrCreateScanClient } from "@/lib/supabase/scan-client";
+import { getWorkerSupabaseClient } from "@/lib/supabase/worker-client";
 
 export async function createClient() {
+  const workerClient = getWorkerSupabaseClient();
+  if (workerClient) {
+    return workerClient;
+  }
+
   const scanClient = getOrCreateScanClient();
   if (scanClient) {
     return scanClient;

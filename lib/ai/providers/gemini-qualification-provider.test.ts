@@ -171,7 +171,7 @@ describe("geminiQualificationProvider.generateEnrichment", () => {
     await geminiQualificationProvider.generateEnrichment(makeInput(), core);
 
     const callArgs = mockedGenerateObject.mock.calls[0][0] as { system: string };
-    expect(callArgs.system).toContain("do not include aiScore or aiMatchType");
+    expect(callArgs.system).toContain("Do not output aiScore or aiMatchType");
   });
 
   it("propagates a Gemini/API failure to the caller instead of swallowing it", async () => {

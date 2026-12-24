@@ -36,12 +36,12 @@ describe("mapDatasetItemToScrapedRedditPost", () => {
     expect(mapped?.projectId).toBe("project-1");
   });
 
-  it("skips comments and holds posts with missing score instead of writing zero", () => {
+  it("skips comments and keeps a missing score null without holding the post", () => {
     expect(mapDatasetItemToScrapedRedditPost({ dataType: "comment", id: "t1_a" }, job)).toBeNull();
 
-    const held = mapDatasetItemToScrapedRedditPost(actorPost({ score: undefined }), job);
-    expect(held?.score).toBeNull();
-    expect(held?.processingHoldReason).toBe("missing_score");
+    const mapped = mapDatasetItemToScrapedRedditPost(actorPost({ score: undefined }), job);
+    expect(mapped?.score).toBeNull();
+    expect(mapped?.processingHoldReason).toBeNull();
   });
 
   it("rejects a post that has no usable mapper id", () => {
