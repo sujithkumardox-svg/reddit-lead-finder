@@ -302,6 +302,40 @@ export async function listClaimableScanJobIds(
     .filter((id): id is string => typeof id === "string" && id !== "");
 }
 
+export async function listSucceededInitialScanJobs(
+  client: SupabaseClient,
+): Promise<Array<Pick<ScanJobRow, "projectId" | "userId">>> {
+  const { data, error } = await client
+    .from("scan_jobs")
+    .select("project_id, user_id")
+    .eq("scan_kind", "initial")
+    .eq("status", "succeeded");
+
+  if (error) {
+    throwDatabaseError(
+      "listSucceededInitialScanJobs Supabase error:",
+      error,
+      "Failed to list projects with a succeeded initial scan.",
+    );
+  }
+
+  const seen = new Set<string>();
+  const projects: Array<Pick<ScanJobRow, "projectId" | "userId">> = [];
+  for (const row of data ?? []) {
+    const projectId = (row as { project_id?: unknown }).project_id;
+    const userId = (row as { user_id?: unknown }).user_id;
+    if (typeof projectId !== "string" || typeof userId !== "string") {
+      continue;
+    }
+    if (seen.has(projectId)) {
+      continue;
+    }
+    seen.add(projectId);
+    projects.push({ projectId, userId });
+  }
+  return projects;
+}
+
 export async function listScanJobsForProject(
   client: SupabaseClient,
   projectId: string,

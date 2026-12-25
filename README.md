@@ -47,6 +47,16 @@ npm run worker:scan
 
 It claims `scan_jobs`, starts or resumes one Harsh Maur Actor run, and writes raw posts to `scraped_reddit_posts`. It is hosting-agnostic and can run on Railway.
 
+## Scan scheduler
+
+The daily scheduler is a separate Node process:
+
+```bash
+npm run scheduler:scan
+```
+
+It creates due daily `scan_jobs` only after a successful initial scan. It does not start Apify runs. The worker claims those jobs independently. Both processes can run as separate Railway services from the Next.js app.
+
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
 ## Learn More

@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
-    "worker:scan": "node --conditions=react-server ./node_modules/tsx/dist/cli.mjs workers/scan-worker.ts"
+    "worker:scan": "node --conditions=react-server ./node_modules/tsx/dist/cli.mjs workers/scan-worker.ts",
+    "scheduler:scan": "node --conditions=react-server ./node_modules/tsx/dist/cli.mjs workers/scan-scheduler.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.11",
