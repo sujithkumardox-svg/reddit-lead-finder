@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/services/scraped-reddit-posts", () => ({
+  ELIGIBLE_SCRAPED_POST_PAGE_SIZE: 100,
   listEligibleScrapedRedditPosts: vi.fn(),
+  listEligibleScrapedRedditPostsPage: vi.fn(),
   mapScrapedRedditPostToRedditPostItem: vi.fn((post: { redditItemId: string }) => ({
     id: post.redditItemId,
     type: "post",
@@ -57,7 +59,10 @@ import { runGeminiQualificationWorker } from "@/services/gemini-qualification-wo
 import { getProjectScanData } from "@/services/projects";
 import { getPhase7ProcessingRecord } from "@/services/reddit-phase7-processing";
 import { runPhase7RelevanceFilter } from "@/services/reddit-phase7-relevance-filter";
-import { listEligibleScrapedRedditPosts } from "@/services/scraped-reddit-posts";
+import {
+  listEligibleScrapedRedditPosts,
+  listEligibleScrapedRedditPostsPage,
+} from "@/services/scraped-reddit-posts";
 import {
   handoffEligibleScrapedPostsToPhase7,
   recoverPendingScrapedPostHandoffs,
@@ -65,6 +70,7 @@ import {
 } from "@/services/scraped-reddit-phase7-handoff";
 
 const mockedList = vi.mocked(listEligibleScrapedRedditPosts);
+const mockedPage = vi.mocked(listEligibleScrapedRedditPostsPage);
 const mockedProject = vi.mocked(getProjectScanData);
 const mockedPhase7 = vi.mocked(runPhase7RelevanceFilter);
 const mockedRecord = vi.mocked(getPhase7ProcessingRecord);
@@ -103,6 +109,7 @@ function eligiblePost(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   mockedList.mockReset();
+  mockedPage.mockReset();
   mockedProject.mockReset();
   mockedPhase7.mockReset();
   mockedRecord.mockReset();
@@ -121,6 +128,10 @@ beforeEach(() => {
     subreddits: [],
   });
   mockedList.mockResolvedValue([eligiblePost()]);
+  mockedPage.mockImplementation(async () => ({
+    posts: await mockedList({} as never, {}),
+    nextCursor: null,
+  }));
   mockedPhase7.mockResolvedValue(undefined);
   mockedRecord.mockResolvedValue({
     id: "phase7-1",
@@ -360,6 +371,82 @@ describe("recoverPendingScrapedPostHandoffs", () => {
     });
 
     await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(0);
+    expect(mockedPhase7).not.toHaveBeenCalled();
+  });
+
+  it("continues recovery across every eligible page instead of stopping at 100 posts", async () => {
+    const firstPage = Array.from({ length: 100 }, (_, index) =>
+      eligiblePost({
+        id: `raw-${index + 1}`,
+        redditItemId: `t3_${index + 1}`,
+        redditPostId: `t3_${index + 1}`,
+        firstSeenAt: "2026-12-24T06:00:00.000Z",
+      }),
+    );
+    const secondPage = [
+      eligiblePost({
+        id: "raw-101",
+        redditItemId: "t3_101",
+        redditPostId: "t3_101",
+        firstSeenAt: "2026-12-24T06:01:00.000Z",
+      }),
+    ];
+
+    mockedPage
+      .mockResolvedValueOnce({
+        posts: firstPage,
+        nextCursor: { firstSeenAt: "2026-12-24T06:00:00.000Z", id: "raw-100" },
+      })
+      .mockResolvedValueOnce({
+        posts: secondPage,
+        nextCursor: null,
+      });
+    mockedList.mockResolvedValue([...firstPage, ...secondPage]);
+    mockedRecord.mockResolvedValue(null);
+    mockedPhase7.mockImplementation(async () => {
+      mockedRecord.mockResolvedValue({
+        id: "phase7-recovered",
+        projectId: "project-1",
+        userId: "user-1",
+        redditItemId: "t3_101",
+        status: "completed",
+        outcome: "not_a_lead",
+        attemptCount: 1,
+        processingStartedAt: "2026-12-24T06:00:00.000Z",
+        lastError: null,
+        lastErrorAt: null,
+        createdAt: "2026-12-24T06:00:00.000Z",
+        updatedAt: "2026-12-24T06:00:00.000Z",
+      });
+    });
+
+    const recovered = await recoverPendingScrapedPostHandoffs({} as never);
+
+    expect(mockedPage).toHaveBeenCalledTimes(2);
+    expect(mockedPage).toHaveBeenNthCalledWith(1, {} as never, {
+      cursor: null,
+      pageSize: 100,
+    });
+    expect(mockedPage).toHaveBeenNthCalledWith(2, {} as never, {
+      cursor: { firstSeenAt: "2026-12-24T06:00:00.000Z", id: "raw-100" },
+      pageSize: 100,
+    });
+    expect(recovered).toBe(1);
+    expect(mockedPhase7).toHaveBeenCalledTimes(1);
+    expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-1" });
+  });
+
+  it("does not report recovery success when a later page fails to load", async () => {
+    mockedPage
+      .mockResolvedValueOnce({
+        posts: [eligiblePost()],
+        nextCursor: { firstSeenAt: "2026-12-24T06:00:00.000Z", id: "raw-1" },
+      })
+      .mockRejectedValueOnce(new Error("eligible post page unavailable"));
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).rejects.toThrow(
+      /eligible post page unavailable/,
+    );
     expect(mockedPhase7).not.toHaveBeenCalled();
   });
 });

@@ -253,20 +253,58 @@ export async function listScrapedRedditPostsForProject(
   return ((data ?? []) as Record<string, unknown>[]).map(mapScrapedRow);
 }
 
-export async function listEligibleScrapedRedditPosts(
+export const ELIGIBLE_SCRAPED_POST_PAGE_SIZE = 100;
+
+export type EligibleScrapedRedditPostCursor = {
+  firstSeenAt: string;
+  id: string;
+};
+
+export type ListEligibleScrapedRedditPostsInput = {
+  projectId?: string;
+  userId?: string;
+  cursor?: EligibleScrapedRedditPostCursor | null;
+  pageSize?: number;
+};
+
+export type EligibleScrapedRedditPostPage = {
+  posts: ScrapedRedditPostRow[];
+  nextCursor: EligibleScrapedRedditPostCursor | null;
+};
+
+function quotePostgrestValue(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function eligiblePostCursorFilter(cursor: EligibleScrapedRedditPostCursor): string {
+  const firstSeenAt = quotePostgrestValue(cursor.firstSeenAt);
+  const id = quotePostgrestValue(cursor.id);
+  return `first_seen_at.gt.${firstSeenAt},and(first_seen_at.eq.${firstSeenAt},id.gt.${id})`;
+}
+
+function pageSizeOf(input?: ListEligibleScrapedRedditPostsInput): number {
+  const pageSize = input?.pageSize ?? ELIGIBLE_SCRAPED_POST_PAGE_SIZE;
+  return Math.max(1, pageSize);
+}
+
+/**
+ * Reads one stable page of Phase 7-eligible raw posts. Ordering is
+ * `(first_seen_at, id)` so a later page can resume after the last seen
+ * row without skipping or repeating records.
+ */
+export async function listEligibleScrapedRedditPostsPage(
   client: SupabaseClient,
-  input?: {
-    projectId?: string;
-    userId?: string;
-    limit?: number;
-  },
-): Promise<ScrapedRedditPostRow[]> {
+  input?: ListEligibleScrapedRedditPostsInput,
+): Promise<EligibleScrapedRedditPostPage> {
+  const pageSize = pageSizeOf(input);
   let query = client
     .from("scraped_reddit_posts")
     .select(SCRAPED_POST_COLUMNS)
     .is("processing_hold_reason", null)
     .not("item_created_at", "is", null)
-    .order("first_seen_at", { ascending: true });
+    .order("first_seen_at", { ascending: true })
+    .order("id", { ascending: true })
+    .limit(pageSize);
 
   if (input?.projectId) {
     query = query.eq("project_id", input.projectId);
@@ -274,16 +312,72 @@ export async function listEligibleScrapedRedditPosts(
   if (input?.userId) {
     query = query.eq("user_id", input.userId);
   }
-  if (input?.limit) {
-    query = query.limit(input.limit);
+  if (input?.cursor) {
+    query = query.or(eligiblePostCursorFilter(input.cursor));
   }
 
   const { data, error } = await query;
   if (error) {
-    throwDatabaseError("listEligibleScrapedRedditPosts Supabase error:", error);
+    throwDatabaseError("listEligibleScrapedRedditPostsPage Supabase error:", error);
   }
 
-  return ((data ?? []) as Record<string, unknown>[])
-    .map(mapScrapedRow)
-    .filter(isEligibleForPhase7);
+  const rows = ((data ?? []) as Record<string, unknown>[]).map(mapScrapedRow);
+  const lastRow = rows[rows.length - 1];
+  return {
+    posts: rows.filter(isEligibleForPhase7),
+    nextCursor:
+      rows.length === pageSize && lastRow
+        ? { firstSeenAt: lastRow.firstSeenAt, id: lastRow.id }
+        : null,
+  };
+}
+
+/**
+ * Loads every Phase 7-eligible raw post by walking stable cursor pages.
+ * Callers that previously relied on an unbounded select now receive the
+ * complete set instead of a silently truncated first page.
+ */
+export async function listEligibleScrapedRedditPosts(
+  client: SupabaseClient,
+  input?: {
+    projectId?: string;
+    userId?: string;
+  },
+): Promise<ScrapedRedditPostRow[]> {
+  const posts: ScrapedRedditPostRow[] = [];
+  const seenIds = new Set<string>();
+  let cursor: EligibleScrapedRedditPostCursor | null = null;
+
+  while (true) {
+    const page = await listEligibleScrapedRedditPostsPage(client, {
+      projectId: input?.projectId,
+      userId: input?.userId,
+      cursor,
+      pageSize: ELIGIBLE_SCRAPED_POST_PAGE_SIZE,
+    });
+
+    for (const post of page.posts) {
+      if (seenIds.has(post.id)) {
+        throw new ScrapedRedditPostError(
+          "Eligible scraped Reddit post pagination returned a duplicate row.",
+        );
+      }
+      seenIds.add(post.id);
+      posts.push(post);
+    }
+
+    if (!page.nextCursor) {
+      return posts;
+    }
+    if (
+      cursor &&
+      cursor.firstSeenAt === page.nextCursor.firstSeenAt &&
+      cursor.id === page.nextCursor.id
+    ) {
+      throw new ScrapedRedditPostError(
+        "Eligible scraped Reddit post pagination did not advance.",
+      );
+    }
+    cursor = page.nextCursor;
+  }
 }

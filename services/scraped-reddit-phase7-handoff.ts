@@ -10,8 +10,11 @@ import { getPhase7ProcessingRecord } from "@/services/reddit-phase7-processing";
 import { runPhase7RelevanceFilter } from "@/services/reddit-phase7-relevance-filter";
 import { buildPhase7ProjectContext } from "@/services/reddit-scan-matching-handler";
 import {
+  ELIGIBLE_SCRAPED_POST_PAGE_SIZE,
   listEligibleScrapedRedditPosts,
+  listEligibleScrapedRedditPostsPage,
   mapScrapedRedditPostToRedditPostItem,
+  type EligibleScrapedRedditPostCursor,
 } from "@/services/scraped-reddit-posts";
 import type { ScanJobRow } from "@/types/scan-jobs";
 
@@ -131,16 +134,37 @@ export async function recoverPendingScrapedPostHandoffs(
   client: SupabaseClient,
 ): Promise<number> {
   return runWithWorkerSupabaseClient(client, async () => {
-    const eligible = await listEligibleScrapedRedditPosts(client, { limit: 100 });
     const groups = new Map<string, { userId: string; projectId: string }>();
+    let cursor: EligibleScrapedRedditPostCursor | null = null;
 
-    for (const post of eligible) {
-      if (await postNeedsHandoff(post.projectId, post.redditItemId)) {
-        groups.set(`${post.projectId}:${post.userId}`, {
-          userId: post.userId,
-          projectId: post.projectId,
-        });
+    while (true) {
+      const page = await listEligibleScrapedRedditPostsPage(client, {
+        cursor,
+        pageSize: ELIGIBLE_SCRAPED_POST_PAGE_SIZE,
+      });
+
+      for (const post of page.posts) {
+        if (await postNeedsHandoff(post.projectId, post.redditItemId)) {
+          groups.set(`${post.projectId}:${post.userId}`, {
+            userId: post.userId,
+            projectId: post.projectId,
+          });
+        }
       }
+
+      if (!page.nextCursor) {
+        break;
+      }
+      if (
+        cursor &&
+        cursor.firstSeenAt === page.nextCursor.firstSeenAt &&
+        cursor.id === page.nextCursor.id
+      ) {
+        throw new ScrapedRedditPhase7HandoffError(
+          "Phase 7 recovery pagination did not advance.",
+        );
+      }
+      cursor = page.nextCursor;
     }
 
     let recovered = 0;
