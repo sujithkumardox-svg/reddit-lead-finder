@@ -334,6 +334,36 @@ export async function persistQualifiedLead(input: PersistQualifiedLeadInput): Pr
 }
 
 /**
+ * Whether this project already has a durable `reddit_leads` row for the
+ * Reddit item. Used by the E2E scan completion coordinator.
+ */
+export async function hasPersistedLeadForProject(
+  projectId: string,
+  redditItemId: string,
+): Promise<boolean> {
+  const supabase = await createClient();
+
+  const { data, error } = await supabase
+    .from("reddit_leads")
+    .select("id")
+    .eq("project_id", projectId)
+    .eq("reddit_item_id", redditItemId)
+    .maybeSingle();
+
+  if (error) {
+    console.error("hasPersistedLeadForProject Supabase error:", {
+      message: error.message,
+      code: error.code,
+      details: error.details,
+      hint: error.hint,
+    });
+    throw new Error("Failed to look up the persisted qualified lead.");
+  }
+
+  return data != null;
+}
+
+/**
  * Lists customer-facing qualified leads for one project owned by `userId`.
  * Duplicate display groups are collapsed after the existing score and date
  * filters. Representatives are then ordered (newest Reddit item by default)

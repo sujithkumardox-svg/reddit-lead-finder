@@ -7,6 +7,7 @@ const {
   claimScanJob,
   heartbeatScanJob,
   listClaimableScanJobIds,
+  listProcessingScanJobs,
   markScanJobNeedsInvestigation,
   prepareScanJobActorRetry,
   recordActorStartRequested,
@@ -16,6 +17,7 @@ const {
   claimScanJob: vi.fn(),
   heartbeatScanJob: vi.fn(),
   listClaimableScanJobIds: vi.fn(),
+  listProcessingScanJobs: vi.fn(),
   markScanJobNeedsInvestigation: vi.fn(),
   prepareScanJobActorRetry: vi.fn(),
   recordActorStartRequested: vi.fn(),
@@ -30,6 +32,7 @@ vi.mock("@/services/scan-jobs", async () => {
     claimScanJob,
     heartbeatScanJob,
     listClaimableScanJobIds,
+    listProcessingScanJobs,
     markScanJobNeedsInvestigation,
     prepareScanJobActorRetry,
     recordActorStartRequested,
@@ -49,10 +52,24 @@ vi.mock("@/services/scraped-reddit-phase7-handoff", () => ({
   recoverPendingScrapedPostHandoffs: vi.fn().mockResolvedValue(0),
 }));
 
-import { handoffScanJobPostsToPhase7 } from "@/services/scraped-reddit-phase7-handoff";
-import { processClaimedScanJob } from "@/services/reddit-scan-worker";
+vi.mock("@/services/scan-job-completion", () => ({
+  completeScanJobIfE2EReady: vi.fn(),
+}));
+
+import {
+  handoffScanJobPostsToPhase7,
+  recoverPendingScrapedPostHandoffs,
+} from "@/services/scraped-reddit-phase7-handoff";
+import { completeScanJobIfE2EReady } from "@/services/scan-job-completion";
+import {
+  completeOwnedProcessingScanJobs,
+  processClaimedScanJob,
+  runRedditScanWorkerLoop,
+} from "@/services/reddit-scan-worker";
 
 const mockedHandoff = vi.mocked(handoffScanJobPostsToPhase7);
+const mockedRecover = vi.mocked(recoverPendingScrapedPostHandoffs);
+const mockedComplete = vi.mocked(completeScanJobIfE2EReady);
 
 function numbered(prefix: string, count: number): string[] {
   return Array.from({ length: count }, (_, index) => `${prefix}-${index + 1}`);
@@ -188,6 +205,8 @@ describe("processClaimedScanJob", () => {
     });
     mockedHandoff.mockReset();
     mockedHandoff.mockResolvedValue({ eligibleCount: 1, handedOffCount: 1 });
+    mockedComplete.mockReset();
+    mockedComplete.mockImplementation(async () => current);
     recordActorStartRequested.mockReset();
     updateScanJobWithLease.mockReset();
     heartbeatScanJob.mockReset();
@@ -275,6 +294,13 @@ describe("processClaimedScanJob", () => {
       mockedHandoff.mock.invocationCallOrder[0],
     );
     expect(mockedHandoff).toHaveBeenCalledTimes(1);
+    expect(mockedComplete).toHaveBeenCalledWith({} as never, {
+      jobId: "job-1",
+      leaseToken: "lease-1",
+      now: new Date("2026-12-24T06:00:00.000Z"),
+      leaseDurationMs: 120000,
+      sleep: undefined,
+    });
   });
 
   it("resumes a saved Run ID and Dataset ID without starting another paid run", async () => {
@@ -345,6 +371,7 @@ describe("processClaimedScanJob", () => {
     expect(current.apifyRunId).toBe("run-1");
     expect(current.lastError).toMatch(/database unavailable/);
     expect(mockedHandoff).not.toHaveBeenCalled();
+    expect(mockedComplete).not.toHaveBeenCalled();
   });
 
   it("keeps the scan in processing if Phase 7 handoff is interrupted", async () => {
@@ -542,6 +569,33 @@ describe("processClaimedScanJob", () => {
     expect(provider.listDatasetPage).not.toHaveBeenCalled();
     expect(persistScrapedRedditPosts).not.toHaveBeenCalled();
     expect(mockedHandoff).toHaveBeenCalledTimes(1);
+    expect(mockedComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("completes a recovered processing job without starting another Apify run", async () => {
+    current = job({
+      status: "processing",
+      actorStartRequestedAt: "2026-12-24T05:50:00.000Z",
+      attemptCount: 1,
+      apifyRunId: "run-1",
+      apifyDatasetId: "dataset-1",
+      actorStatus: "SUCCEEDED",
+    });
+    mockedComplete.mockImplementation(async () => {
+      current = {
+        ...current,
+        status: "succeeded",
+        completedAt: "2026-12-24T06:00:00.000Z",
+      };
+      return current;
+    });
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(result.status).toBe("succeeded");
+    expect(provider.startRun).not.toHaveBeenCalled();
+    expect(provider.getRun).not.toHaveBeenCalled();
+    expect(mockedComplete).toHaveBeenCalledTimes(1);
   });
 
   it("maintains the processing heartbeat while downstream work is underway", async () => {
@@ -578,5 +632,135 @@ describe("processClaimedScanJob", () => {
 
     expect(result.status).toBe("processing");
     expect(heartbeatScanJob.mock.calls.length).toBeGreaterThan(heartbeatsBeforeTick);
+  });
+});
+
+describe("recovery completion", () => {
+  let current: ScanJobRow;
+  let provider: DurableRedditScanProvider;
+
+  beforeEach(() => {
+    current = job({
+      status: "processing",
+      actorStartRequestedAt: "2026-12-24T05:50:00.000Z",
+      attemptCount: 1,
+      apifyRunId: "run-1",
+      apifyDatasetId: "dataset-1",
+      actorStatus: "SUCCEEDED",
+      leaseOwner: "worker-1",
+      leaseToken: "lease-1",
+      leaseExpiresAt: "2026-12-24T06:02:00.000Z",
+    });
+    provider = createProvider();
+    persistScrapedRedditPosts.mockReset();
+    mockedHandoff.mockReset();
+    mockedHandoff.mockResolvedValue({ eligibleCount: 1, handedOffCount: 1 });
+    mockedRecover.mockReset();
+    mockedRecover.mockResolvedValue(1);
+    mockedComplete.mockReset();
+    mockedComplete.mockImplementation(async () => current);
+    claimScanJob.mockReset();
+    listClaimableScanJobIds.mockReset();
+    listProcessingScanJobs.mockReset();
+    heartbeatScanJob.mockReset();
+    updateScanJobWithLease.mockReset();
+    heartbeatScanJob.mockImplementation(async () => current);
+    updateScanJobWithLease.mockImplementation(async (_client, { update }) => {
+      current = applyUpdate(current, update);
+      return current;
+    });
+  });
+
+  const deps = () => ({
+    client: {} as never,
+    provider,
+    leaseOwner: "worker-1",
+    now: () => new Date("2026-12-24T06:00:00.000Z"),
+  });
+
+  it("invokes the completion coordinator after drain finishes downstream work", async () => {
+    listProcessingScanJobs.mockResolvedValue([current]);
+    mockedComplete.mockImplementation(async () => {
+      current = {
+        ...current,
+        status: "succeeded",
+        completedAt: "2026-12-24T06:00:00.000Z",
+      };
+      return current;
+    });
+
+    const completed = await completeOwnedProcessingScanJobs(deps());
+
+    expect(completed).toBe(1);
+    expect(mockedComplete).toHaveBeenCalledTimes(1);
+    expect(provider.startRun).not.toHaveBeenCalled();
+    expect(provider.getRun).not.toHaveBeenCalled();
+  });
+
+  it("lets the worker loop recover downstream work and complete the scan without a new Apify run", async () => {
+    listClaimableScanJobIds.mockResolvedValue([]);
+    listProcessingScanJobs.mockResolvedValue([current]);
+    mockedComplete.mockImplementation(async () => {
+      current = {
+        ...current,
+        status: "succeeded",
+        completedAt: "2026-12-24T06:00:00.000Z",
+      };
+      return current;
+    });
+
+    let loops = 0;
+    await runRedditScanWorkerLoop(deps(), {
+      pollIntervalMs: 1,
+      shouldStop: () => {
+        loops += 1;
+        return loops > 1;
+      },
+    });
+
+    expect(mockedRecover).toHaveBeenCalledTimes(1);
+    expect(mockedComplete).toHaveBeenCalledTimes(1);
+    expect(provider.startRun).not.toHaveBeenCalled();
+    expect(current.status).toBe("succeeded");
+  });
+
+  it("does not complete a processing job whose live lease belongs to another worker", async () => {
+    current = {
+      ...current,
+      leaseOwner: "worker-2",
+    };
+    listProcessingScanJobs.mockResolvedValue([current]);
+
+    const completed = await completeOwnedProcessingScanJobs(deps());
+
+    expect(completed).toBe(0);
+    expect(mockedComplete).not.toHaveBeenCalled();
+    expect(claimScanJob).not.toHaveBeenCalled();
+    expect(provider.startRun).not.toHaveBeenCalled();
+  });
+
+  it("reclaims an expired processing lease and completes without starting Apify", async () => {
+    current = {
+      ...current,
+      leaseExpiresAt: "2026-12-24T05:59:00.000Z",
+    };
+    listProcessingScanJobs.mockResolvedValue([current]);
+    claimScanJob.mockImplementation(async () => current);
+    mockedComplete.mockImplementation(async () => {
+      current = {
+        ...current,
+        status: "succeeded",
+        completedAt: "2026-12-24T06:00:00.000Z",
+      };
+      return current;
+    });
+
+    const completed = await completeOwnedProcessingScanJobs(deps());
+
+    expect(claimScanJob).toHaveBeenCalledTimes(1);
+    expect(completed).toBe(1);
+    expect(provider.startRun).not.toHaveBeenCalled();
+    expect(mockedHandoff).toHaveBeenCalledTimes(1);
+    expect(mockedComplete).toHaveBeenCalled();
   });
 });

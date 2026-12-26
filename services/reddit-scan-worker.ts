@@ -10,7 +10,11 @@ import {
 import { RedditProviderError } from "@/lib/reddit/providers/reddit-post-search-provider";
 import type { DurableRedditScanProvider } from "@/lib/reddit/providers/reddit-post-search-provider";
 import { DEFAULT_SCAN_JOB_LEASE_MS } from "@/lib/scans/scan-job-config";
-import { canResumeKnownActorRun } from "@/lib/scans/scan-job-lease";
+import {
+  canResumeKnownActorRun,
+  hasLiveLease,
+  isScanJobClaimEligible,
+} from "@/lib/scans/scan-job-lease";
 import {
   canStartAnotherActorAttempt,
   nextActorAttemptAt,
@@ -25,12 +29,14 @@ import {
   claimScanJob,
   heartbeatScanJob,
   listClaimableScanJobIds,
+  listProcessingScanJobs,
   markScanJobNeedsInvestigation,
   prepareScanJobActorRetry,
   recordActorStartRequested,
   ScanJobError,
   updateScanJobWithLease,
 } from "@/services/scan-jobs";
+import { completeScanJobIfE2EReady } from "@/services/scan-job-completion";
 import {
   handoffScanJobPostsToPhase7,
   recoverPendingScrapedPostHandoffs,
@@ -369,6 +375,91 @@ async function runDownstreamProcessing(
   });
 }
 
+async function finishProcessingIfReady(
+  deps: RedditScanWorkerDeps,
+  job: ScanJobRow,
+): Promise<ScanJobRow> {
+  if (!job.leaseToken) {
+    throw new ScanJobError("The scan job lease is no longer valid.", "lease_lost");
+  }
+  return completeScanJobIfE2EReady(deps.client, {
+    jobId: job.id,
+    leaseToken: job.leaseToken,
+    now: nowDate(deps),
+    leaseDurationMs: leaseMs(deps),
+    sleep: deps.sleep,
+  });
+}
+
+function isTerminalProcessingOutcome(status: ScanJobRow["status"]): boolean {
+  return status === "succeeded" || status === "failed" || status === "needs_investigation";
+}
+
+/**
+ * After drain/recovery, complete processing jobs this worker still owns,
+ * or reclaim expired processing leases. Never starts a new Apify run.
+ */
+export async function completeOwnedProcessingScanJobs(
+  deps: RedditScanWorkerDeps,
+): Promise<number> {
+  const jobs = await listProcessingScanJobs(deps.client);
+  let completed = 0;
+
+  for (const job of jobs) {
+    try {
+      if (
+        job.leaseOwner === deps.leaseOwner &&
+        job.leaseToken &&
+        hasLiveLease(job, nowDate(deps))
+      ) {
+        const finished = await finishProcessingIfReady(deps, job);
+        if (isTerminalProcessingOutcome(finished.status)) {
+          completed += 1;
+        }
+        continue;
+      }
+
+      if (!isScanJobClaimEligible(job, nowDate(deps))) {
+        continue;
+      }
+
+      const claimed = await claimScanJob(deps.client, {
+        jobId: job.id,
+        leaseOwner: deps.leaseOwner,
+        leaseDurationMs: leaseMs(deps),
+      });
+      if (claimed.status !== "processing") {
+        continue;
+      }
+      const result = await processClaimedScanJob(deps, claimed);
+      if (isTerminalProcessingOutcome(result.status)) {
+        completed += 1;
+      }
+    } catch (error) {
+      if (error instanceof ScanJobError && error.code === "lease_lost") {
+        continue;
+      }
+      if (
+        error instanceof ScanJobError &&
+        (error.code === "claim_rejected" || error.code === "investigation_required")
+      ) {
+        continue;
+      }
+      const message =
+        error instanceof Error ? error.message : "Scan completion recovery did not finish.";
+      if (job.leaseToken && job.leaseOwner === deps.leaseOwner) {
+        try {
+          await updateJob(deps, job, { lastError: message });
+        } catch {
+          // Lease loss is handled by the next claim. Do not start another run.
+        }
+      }
+    }
+  }
+
+  return completed;
+}
+
 async function failOrRetryAttempt(
   deps: RedditScanWorkerDeps,
   job: ScanJobRow,
@@ -479,6 +570,7 @@ export async function processClaimedScanJob(
             lastError: message,
           });
         }
+        job = await finishProcessingIfReady(deps, job);
         return { jobId: job.id, status: job.status };
       }
 
@@ -545,6 +637,7 @@ export async function processClaimedScanJob(
             lastError: message,
           });
         }
+        job = await finishProcessingIfReady(deps, job);
         return { jobId: job.id, status: job.status };
       }
 
@@ -652,7 +745,8 @@ export async function runRedditScanWorkerLoop(
       const recovered = deps.recoverPendingHandoffs
         ? await deps.recoverPendingHandoffs()
         : await recoverPendingScrapedPostHandoffs(deps.client);
-      if (recovered === 0) {
+      const completed = await completeOwnedProcessingScanJobs(deps);
+      if (recovered === 0 && completed === 0) {
         await sleep(pollIntervalMs);
       }
     }

@@ -303,6 +303,37 @@ export async function listClaimableScanJobIds(
     .filter((id): id is string => typeof id === "string" && id !== "");
 }
 
+/**
+ * Lists scan jobs whose scrape finished and whose downstream work may
+ * still be unfinished. Recovery uses this after drain so a processing
+ * job can be completed without starting another Apify run.
+ */
+export async function listProcessingScanJobs(
+  client: SupabaseClient,
+  input?: {
+    limit?: number;
+  },
+): Promise<ScanJobRow[]> {
+  const limit = Math.max(1, input?.limit ?? 50);
+
+  const { data, error } = await client
+    .from("scan_jobs")
+    .select(SCAN_JOB_COLUMNS)
+    .eq("status", "processing")
+    .order("initiated_at", { ascending: true })
+    .limit(limit);
+
+  if (error) {
+    throwDatabaseError(
+      "listProcessingScanJobs Supabase error:",
+      error,
+      "Failed to list processing scan jobs.",
+    );
+  }
+
+  return ((data ?? []) as ScanJobRecord[]).map(mapRowToScanJob);
+}
+
 export async function listSucceededInitialScanJobs(
   client: SupabaseClient,
 ): Promise<Array<Pick<ScanJobRow, "projectId" | "userId">>> {
