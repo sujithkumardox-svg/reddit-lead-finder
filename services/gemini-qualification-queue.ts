@@ -25,7 +25,7 @@ const QUEUE_COLUMNS =
   "id, project_id, user_id, reddit_item_id, item_type, parent_post_id, subreddit, title, body, matched_text, author, author_id, permalink, reddit_score, num_comments, item_created_at, matched_terms, numerical_score, diversity_bonus, final_score, qualification_reason, status, processing_started_at, attempt_count, error_message, gemini_call_attempted_at, ai_qualified, ai_score, ai_match_type, ai_lead_summary, ai_match_reason, ai_possible_competitor, ai_possible_competitor_reason, ai_provider, ai_model, created_at, updated_at";
 
 /** Visibility timeout `recoverStaleProcessing` uses when the caller doesn't pass one. */
-const DEFAULT_VISIBILITY_TIMEOUT_MS = 15 * 60 * 1000;
+export const DEFAULT_VISIBILITY_TIMEOUT_MS = 15 * 60 * 1000;
 
 /**
  * Total claims allowed for a failed row whose Gemini result was never stored.
@@ -225,6 +225,96 @@ export async function hasQueuedRedditItemForProject(
   }
 
   return data !== null;
+}
+
+/**
+ * Loads this project's Phase 9 queue row for one Reddit item, including
+ * the durable status fields recovery needs. Existence alone is not a
+ * completion signal.
+ */
+export async function getQualificationQueueRecordForProject(
+  projectId: string,
+  redditItemId: string,
+): Promise<GeminiQualificationQueueRow | null> {
+  const supabase = await createClient();
+
+  const { data, error } = await supabase
+    .from("gemini_qualification_queue")
+    .select(QUEUE_COLUMNS)
+    .eq("project_id", projectId)
+    .eq("reddit_item_id", redditItemId)
+    .maybeSingle();
+
+  if (error) {
+    console.error("getQualificationQueueRecordForProject Supabase error:", {
+      message: error.message,
+      code: error.code,
+      details: error.details,
+      hint: error.hint,
+    });
+    if (isPhase7AuthRejectionCode(error.code)) {
+      throw new Phase7ClaimAuthError(error.code);
+    }
+    throw new Error("Failed to look up the Phase 9 queue entry.");
+  }
+
+  return data ? mapRowToQueueRow(data as QueueRowRecord) : null;
+}
+
+export type Phase9QueueRecoverySnapshot = Pick<
+  GeminiQualificationQueueRow,
+  "status" | "processingStartedAt" | "attemptCount" | "errorMessage" | "aiScore"
+>;
+
+/**
+ * Whether an existing Phase 9 queue row still has recoverable work under
+ * the established retry rules. A missing row is recoverable because a
+ * Phase 7 `lead` still needs to be enqueued. `completed` is the only
+ * successful terminal queue status.
+ *
+ * Failed rows follow `reopenEligibleFailedRows`: stored `ai_score` rows
+ * and ordinary failures still under `MAX_QUALIFICATION_ATTEMPTS` are
+ * retryable. Ambiguous Gemini-attempt failures and exhausted retries are
+ * not auto-recovered. Fresh `processing` rows stay with the active
+ * worker; stale `processing` rows are recoverable through
+ * `recoverStaleProcessing`.
+ */
+export function isPhase9QueueWorkRecoverable(
+  row: Phase9QueueRecoverySnapshot | null,
+  now: Date = new Date(),
+  staleTimeoutMs: number = DEFAULT_VISIBILITY_TIMEOUT_MS,
+): boolean {
+  if (!row) {
+    return true;
+  }
+
+  if (row.status === "completed") {
+    return false;
+  }
+
+  if (row.status === "pending") {
+    return true;
+  }
+
+  if (row.status === "processing") {
+    if (!row.processingStartedAt) {
+      return true;
+    }
+    return now.getTime() - Date.parse(row.processingStartedAt) > staleTimeoutMs;
+  }
+
+  if (row.status === "failed") {
+    if (row.aiScore !== null) {
+      return true;
+    }
+    return Boolean(
+      row.errorMessage &&
+        row.errorMessage !== AMBIGUOUS_GEMINI_ATTEMPT_MESSAGE &&
+        row.attemptCount < MAX_QUALIFICATION_ATTEMPTS,
+    );
+  }
+
+  return true;
 }
 
 /**

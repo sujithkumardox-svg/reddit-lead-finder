@@ -42,9 +42,16 @@ vi.mock("@/services/reddit-phase7-processing", () => ({
   getPhase7ProcessingRecord: vi.fn(),
 }));
 
-vi.mock("@/services/gemini-qualification-queue", () => ({
-  hasQueuedRedditItemForProject: vi.fn(),
-}));
+vi.mock("@/services/gemini-qualification-queue", async () => {
+  const actual = await vi.importActual<typeof import("@/services/gemini-qualification-queue")>(
+    "@/services/gemini-qualification-queue",
+  );
+  return {
+    ...actual,
+    hasQueuedRedditItemForProject: vi.fn(),
+    getQualificationQueueRecordForProject: vi.fn(),
+  };
+});
 
 vi.mock("@/services/gemini-qualification-worker", () => ({
   runGeminiQualificationWorker: vi.fn(),
@@ -54,7 +61,11 @@ vi.mock("@/lib/supabase/worker-client", () => ({
   runWithWorkerSupabaseClient: vi.fn(async (_client: unknown, fn: () => Promise<unknown>) => fn()),
 }));
 
-import { hasQueuedRedditItemForProject } from "@/services/gemini-qualification-queue";
+import {
+  AMBIGUOUS_GEMINI_ATTEMPT_MESSAGE,
+  getQualificationQueueRecordForProject,
+  hasQueuedRedditItemForProject,
+} from "@/services/gemini-qualification-queue";
 import { runGeminiQualificationWorker } from "@/services/gemini-qualification-worker";
 import { getProjectScanData } from "@/services/projects";
 import { getPhase7ProcessingRecord } from "@/services/reddit-phase7-processing";
@@ -75,6 +86,7 @@ const mockedProject = vi.mocked(getProjectScanData);
 const mockedPhase7 = vi.mocked(runPhase7RelevanceFilter);
 const mockedRecord = vi.mocked(getPhase7ProcessingRecord);
 const mockedQueued = vi.mocked(hasQueuedRedditItemForProject);
+const mockedQueueRecord = vi.mocked(getQualificationQueueRecordForProject);
 const mockedPhase9 = vi.mocked(runGeminiQualificationWorker);
 
 function eligiblePost(overrides: Record<string, unknown> = {}) {
@@ -114,6 +126,7 @@ beforeEach(() => {
   mockedPhase7.mockReset();
   mockedRecord.mockReset();
   mockedQueued.mockReset();
+  mockedQueueRecord.mockReset();
   mockedPhase9.mockReset();
 
   mockedProject.mockResolvedValue({
@@ -148,6 +161,45 @@ beforeEach(() => {
     updatedAt: "2026-12-24T06:00:00.000Z",
   });
   mockedQueued.mockResolvedValue(true);
+  mockedQueueRecord.mockResolvedValue({
+    id: "queue-1",
+    projectId: "project-1",
+    userId: "user-1",
+    redditItemId: "t3_abc",
+    itemType: "post",
+    parentPostId: null,
+    subreddit: "SaaS",
+    title: "Need a tool",
+    body: "Recommendations?",
+    matchedText: "Need a tool\n\nRecommendations?",
+    author: "user",
+    authorId: "t2_user",
+    permalink: "https://reddit.com/x",
+    redditScore: 3,
+    numComments: 1,
+    itemCreatedAt: "2026-12-22T10:00:00.000Z",
+    matchedTerms: null,
+    numericalScore: null,
+    diversityBonus: null,
+    finalScore: null,
+    qualificationReason: null,
+    status: "completed",
+    processingStartedAt: null,
+    attemptCount: 1,
+    errorMessage: null,
+    geminiCallAttemptedAt: "2026-12-24T06:00:00.000Z",
+    aiQualified: false,
+    aiScore: 3,
+    aiMatchType: "none",
+    aiLeadSummary: null,
+    aiMatchReason: null,
+    aiPossibleCompetitor: null,
+    aiPossibleCompetitorReason: null,
+    aiProvider: "google",
+    aiModel: "gemini",
+    createdAt: "2026-12-24T06:00:00.000Z",
+    updatedAt: "2026-12-24T06:00:00.000Z",
+  });
   mockedPhase9.mockResolvedValue({
     processed: 0,
     qualified: 0,
@@ -448,5 +500,205 @@ describe("recoverPendingScrapedPostHandoffs", () => {
       /eligible post page unavailable/,
     );
     expect(mockedPhase7).not.toHaveBeenCalled();
+  });
+
+  function completedLeadRecord() {
+    mockedRecord.mockResolvedValue({
+      id: "phase7-1",
+      projectId: "project-1",
+      userId: "user-1",
+      redditItemId: "t3_abc",
+      status: "completed",
+      outcome: "lead",
+      attemptCount: 1,
+      processingStartedAt: "2026-12-24T06:00:00.000Z",
+      lastError: null,
+      lastErrorAt: null,
+      createdAt: "2026-12-24T06:00:00.000Z",
+      updatedAt: "2026-12-24T06:00:00.000Z",
+    });
+  }
+
+  it("does not recover a lead whose Phase 9 qualification already completed", async () => {
+    completedLeadRecord();
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "completed",
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(0);
+    expect(mockedPhase7).not.toHaveBeenCalled();
+    expect(mockedPhase9).not.toHaveBeenCalled();
+  });
+
+  it("recovers a lead whose existing queue row is still pending", async () => {
+    completedLeadRecord();
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "pending",
+      aiScore: null,
+    });
+    mockedPhase7.mockImplementation(async () => {
+      mockedRecord.mockResolvedValue({
+        id: "phase7-1",
+        projectId: "project-1",
+        userId: "user-1",
+        redditItemId: "t3_abc",
+        status: "completed",
+        outcome: "lead",
+        attemptCount: 1,
+        processingStartedAt: "2026-12-24T06:00:00.000Z",
+        lastError: null,
+        lastErrorAt: null,
+        createdAt: "2026-12-24T06:00:00.000Z",
+        updatedAt: "2026-12-24T06:00:00.000Z",
+      });
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(1);
+    expect(mockedPhase7).toHaveBeenCalledTimes(1);
+    expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-1" });
+    expect(mockedQueueRecord).toHaveBeenCalledWith("project-1", "t3_abc");
+  });
+
+  it("does not treat queue-row existence alone as successful Phase 9 completion", async () => {
+    completedLeadRecord();
+    mockedQueued.mockResolvedValue(true);
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "pending",
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(1);
+    expect(mockedPhase9).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers retryable failed queue records through the existing Phase 9 worker", async () => {
+    completedLeadRecord();
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "failed",
+      attemptCount: 1,
+      errorMessage: "Gemini request timed out",
+      aiScore: null,
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(1);
+    expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-1" });
+  });
+
+  it("recovers stale processing queue records", async () => {
+    completedLeadRecord();
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "processing",
+      processingStartedAt: "2020-01-01T00:00:00.000Z",
+      attemptCount: 1,
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(1);
+    expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-1" });
+  });
+
+  it("does not recover a fresh processing lease or a non-retryable failed row", async () => {
+    completedLeadRecord();
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "processing",
+      processingStartedAt: new Date().toISOString(),
+      attemptCount: 1,
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(0);
+    expect(mockedPhase9).not.toHaveBeenCalled();
+
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "failed",
+      attemptCount: 1,
+      errorMessage: AMBIGUOUS_GEMINI_ATTEMPT_MESSAGE,
+      aiScore: null,
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(0);
+    expect(mockedPhase9).not.toHaveBeenCalled();
+  });
+
+  it("keeps Phase 9 recovery project-scoped", async () => {
+    mockedPage.mockResolvedValue({
+      posts: [
+        eligiblePost({
+          projectId: "project-2",
+          userId: "user-2",
+          redditItemId: "t3_other",
+        }),
+      ],
+      nextCursor: null,
+    });
+    mockedProject.mockResolvedValue({
+      id: "project-2",
+      isActive: true,
+      description: "Lead finder",
+      keywords: ["leads"],
+      hiddenKeywords: [],
+      intentPhrases: ["looking for"],
+      painPhrases: ["manual"],
+      competitors: ["Syften"],
+      subreddits: [],
+    });
+    mockedRecord.mockResolvedValue({
+      id: "phase7-2",
+      projectId: "project-2",
+      userId: "user-2",
+      redditItemId: "t3_other",
+      status: "completed",
+      outcome: "lead",
+      attemptCount: 1,
+      processingStartedAt: "2026-12-24T06:00:00.000Z",
+      lastError: null,
+      lastErrorAt: null,
+      createdAt: "2026-12-24T06:00:00.000Z",
+      updatedAt: "2026-12-24T06:00:00.000Z",
+    });
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-2", "t3_other"))!,
+      projectId: "project-2",
+      userId: "user-2",
+      redditItemId: "t3_other",
+      status: "pending",
+    });
+    mockedList.mockResolvedValue([
+      eligiblePost({
+        projectId: "project-2",
+        userId: "user-2",
+        redditItemId: "t3_other",
+      }),
+    ]);
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(1);
+    expect(mockedQueueRecord).toHaveBeenCalledWith("project-2", "t3_other");
+    expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-2" });
+    expect(mockedPhase9).not.toHaveBeenCalledWith({ projectId: "project-1" });
+  });
+
+  it("re-enters the existing project-scoped Phase 9 worker instead of creating duplicate qualification work", async () => {
+    completedLeadRecord();
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "pending",
+    });
+
+    await Promise.all([
+      recoverPendingScrapedPostHandoffs({} as never),
+      recoverPendingScrapedPostHandoffs({} as never),
+    ]);
+
+    expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-1" });
+    expect(mockedPhase9).not.toHaveBeenCalledWith({ projectId: "project-2" });
+    expect(mockedQueueRecord).toHaveBeenCalledWith("project-1", "t3_abc");
+    expect(mockedList).toHaveBeenCalledWith({} as never, {
+      projectId: "project-1",
+      userId: "user-1",
+    });
   });
 });

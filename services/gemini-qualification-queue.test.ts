@@ -22,7 +22,9 @@ import {
   claimNextPending,
   countProjectQueueRowsSince,
   enqueueCandidate,
+  getQualificationQueueRecordForProject,
   hasQueuedRedditItemForProject,
+  isPhase9QueueWorkRecoverable,
   markCompleted,
   markFailed,
   markGeminiCallAttempted,
@@ -777,6 +779,149 @@ describe("hasQueuedRedditItemForProject", () => {
 
     await expect(hasQueuedRedditItemForProject("project-a", "t3_post1")).resolves.toBe(false);
     expect(chain.eq).toHaveBeenCalledWith("project_id", "project-a");
+  });
+});
+
+describe("getQualificationQueueRecordForProject", () => {
+  it("loads the project-scoped queue row instead of treating existence as completion", async () => {
+    const chain = createChain({
+      data: makeDbRow({ status: "pending", project_id: "project-a" }),
+      error: null,
+    });
+    mockedCreateClient.mockResolvedValue({ from: vi.fn(() => chain) } as never);
+
+    await expect(
+      getQualificationQueueRecordForProject("project-a", "t3_post1"),
+    ).resolves.toMatchObject({
+      projectId: "project-a",
+      redditItemId: "t3_post1",
+      status: "pending",
+    });
+    expect(chain.eq).toHaveBeenCalledWith("project_id", "project-a");
+    expect(chain.eq).toHaveBeenCalledWith("reddit_item_id", "t3_post1");
+    expect(chain.eq).not.toHaveBeenCalledWith("project_id", "project-b");
+  });
+});
+
+describe("isPhase9QueueWorkRecoverable", () => {
+  const now = new Date("2026-12-26T12:00:00.000Z");
+
+  it("treats a missing queue row as recoverable for a Phase 7 lead", () => {
+    expect(isPhase9QueueWorkRecoverable(null, now)).toBe(true);
+  });
+
+  it("does not recover successfully completed qualification", () => {
+    expect(
+      isPhase9QueueWorkRecoverable(
+        {
+          status: "completed",
+          processingStartedAt: null,
+          attemptCount: 1,
+          errorMessage: null,
+          aiScore: 8,
+        },
+        now,
+      ),
+    ).toBe(false);
+  });
+
+  it("keeps pending queue records recoverable", () => {
+    expect(
+      isPhase9QueueWorkRecoverable(
+        {
+          status: "pending",
+          processingStartedAt: null,
+          attemptCount: 0,
+          errorMessage: null,
+          aiScore: null,
+        },
+        now,
+      ),
+    ).toBe(true);
+  });
+
+  it("does not treat a fresh processing lease as recoverable", () => {
+    expect(
+      isPhase9QueueWorkRecoverable(
+        {
+          status: "processing",
+          processingStartedAt: "2026-12-26T11:50:00.000Z",
+          attemptCount: 1,
+          errorMessage: null,
+          aiScore: null,
+        },
+        now,
+      ),
+    ).toBe(false);
+  });
+
+  it("recovers stale processing records after the existing visibility timeout", () => {
+    expect(
+      isPhase9QueueWorkRecoverable(
+        {
+          status: "processing",
+          processingStartedAt: "2026-12-26T11:44:59.000Z",
+          attemptCount: 1,
+          errorMessage: null,
+          aiScore: null,
+        },
+        now,
+      ),
+    ).toBe(true);
+  });
+
+  it("recovers retryable failed records and stored Gemini results", () => {
+    expect(
+      isPhase9QueueWorkRecoverable(
+        {
+          status: "failed",
+          processingStartedAt: null,
+          attemptCount: 1,
+          errorMessage: "Gemini request timed out",
+          aiScore: null,
+        },
+        now,
+      ),
+    ).toBe(true);
+    expect(
+      isPhase9QueueWorkRecoverable(
+        {
+          status: "failed",
+          processingStartedAt: null,
+          attemptCount: 3,
+          errorMessage: "lead persist failed",
+          aiScore: 7,
+        },
+        now,
+      ),
+    ).toBe(true);
+  });
+
+  it("does not auto-recover ambiguous or exhausted failed records", () => {
+    expect(
+      isPhase9QueueWorkRecoverable(
+        {
+          status: "failed",
+          processingStartedAt: null,
+          attemptCount: 1,
+          errorMessage: AMBIGUOUS_GEMINI_ATTEMPT_MESSAGE,
+          aiScore: null,
+        },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isPhase9QueueWorkRecoverable(
+        {
+          status: "failed",
+          processingStartedAt: null,
+          attemptCount: MAX_QUALIFICATION_ATTEMPTS,
+          errorMessage: "Gemini request timed out",
+          aiScore: null,
+        },
+        now,
+      ),
+    ).toBe(false);
   });
 });
 

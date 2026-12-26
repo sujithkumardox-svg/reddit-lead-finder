@@ -3,7 +3,11 @@ import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { runWithWorkerSupabaseClient } from "@/lib/supabase/worker-client";
-import { hasQueuedRedditItemForProject } from "@/services/gemini-qualification-queue";
+import {
+  getQualificationQueueRecordForProject,
+  hasQueuedRedditItemForProject,
+  isPhase9QueueWorkRecoverable,
+} from "@/services/gemini-qualification-queue";
 import { runGeminiQualificationWorker } from "@/services/gemini-qualification-worker";
 import { getProjectScanData } from "@/services/projects";
 import { getPhase7ProcessingRecord } from "@/services/reddit-phase7-processing";
@@ -125,7 +129,8 @@ async function postNeedsHandoff(
     return true;
   }
   if (record.outcome === "lead") {
-    return !(await hasQueuedRedditItemForProject(projectId, redditItemId));
+    const queueRow = await getQualificationQueueRecordForProject(projectId, redditItemId);
+    return isPhase9QueueWorkRecoverable(queueRow);
   }
   return false;
 }
