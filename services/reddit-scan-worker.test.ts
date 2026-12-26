@@ -268,8 +268,12 @@ describe("processClaimedScanJob", () => {
     });
     expect(listDatasetPage).toHaveBeenNthCalledWith(1, "dataset-1", 0, 1000);
     expect(listDatasetPage).toHaveBeenNthCalledWith(2, "dataset-1", 1000, 1000);
-    expect(result.status).toBe("succeeded");
+    expect(result.status).toBe("processing");
+    expect(current.completedAt).toBeNull();
     expect(current.postsPersisted).toBe(1001);
+    expect(persistScrapedRedditPosts.mock.invocationCallOrder[0]).toBeLessThan(
+      mockedHandoff.mock.invocationCallOrder[0],
+    );
     expect(mockedHandoff).toHaveBeenCalledTimes(1);
   });
 
@@ -299,7 +303,8 @@ describe("processClaimedScanJob", () => {
     expect(recordActorStartRequested).not.toHaveBeenCalled();
     expect(provider.getRun).toHaveBeenCalledWith("run-1", { waitForFinishSecs: 20 });
     expect(listDatasetPage).toHaveBeenCalledWith("dataset-1", 1000, 1000);
-    expect(result.status).toBe("succeeded");
+    expect(result.status).toBe("processing");
+    expect(current.completedAt).toBeNull();
   });
 
   it("completes an ABORTED run after persisting the available dataset", async () => {
@@ -324,7 +329,8 @@ describe("processClaimedScanJob", () => {
 
     const result = await processClaimedScanJob(deps(), current);
 
-    expect(result.status).toBe("succeeded");
+    expect(result.status).toBe("processing");
+    expect(current.completedAt).toBeNull();
     expect(provider.listDatasetPage).toHaveBeenCalledWith("dataset-1", 0, 1000);
   });
 
@@ -334,18 +340,21 @@ describe("processClaimedScanJob", () => {
     const result = await processClaimedScanJob(deps(), current);
 
     expect(result.status).not.toBe("succeeded");
+    expect(result.status).not.toBe("processing");
     expect(provider.startRun).toHaveBeenCalledTimes(1);
     expect(current.apifyRunId).toBe("run-1");
     expect(current.lastError).toMatch(/database unavailable/);
     expect(mockedHandoff).not.toHaveBeenCalled();
   });
 
-  it("marks the scan succeeded after durable persistence even if Phase 7 handoff is interrupted", async () => {
+  it("keeps the scan in processing if Phase 7 handoff is interrupted", async () => {
     mockedHandoff.mockRejectedValue(new Error("phase 7 handoff interrupted"));
 
     const result = await processClaimedScanJob(deps(), current);
 
-    expect(result.status).toBe("succeeded");
+    expect(result.status).toBe("processing");
+    expect(current.completedAt).toBeNull();
+    expect(current.lastError).toMatch(/phase 7 handoff interrupted/);
     expect(mockedHandoff).toHaveBeenCalledTimes(1);
     expect(provider.startRun).toHaveBeenCalledTimes(1);
   });
@@ -381,7 +390,8 @@ describe("processClaimedScanJob", () => {
 
     expect(prepareScanJobActorRetry).toHaveBeenCalledTimes(1);
     expect(startRun).toHaveBeenCalledTimes(2);
-    expect(result.status).toBe("succeeded");
+    expect(result.status).toBe("processing");
+    expect(current.completedAt).toBeNull();
     expect(current.apifyRunId).toBe("run-2");
   });
 
@@ -486,6 +496,7 @@ describe("processClaimedScanJob", () => {
     const result = await processClaimedScanJob(deps(), current);
 
     expect(result.status).not.toBe("succeeded");
+    expect(result.status).not.toBe("processing");
     expect(provider.startRun).toHaveBeenCalledTimes(1);
     expect(current.apifyRunId).toBe("run-1");
     expect(prepareScanJobActorRetry).not.toHaveBeenCalled();
@@ -506,5 +517,66 @@ describe("processClaimedScanJob", () => {
     expect(current.customerMessage).toBe(
       "We couldn't complete your initial scan. We're experiencing a temporary issue while scanning Reddit. Please try again later.",
     );
+  });
+
+  it("resumes a processing job from persisted posts without starting another paid run", async () => {
+    current = job({
+      status: "processing",
+      actorStartRequestedAt: "2026-12-24T05:50:00.000Z",
+      attemptCount: 1,
+      apifyRunId: "run-1",
+      apifyDatasetId: "dataset-1",
+      actorStatus: "SUCCEEDED",
+      datasetOffset: 1,
+      datasetItemsSeen: 1,
+      postsPersisted: 1,
+    });
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(result.status).toBe("processing");
+    expect(current.completedAt).toBeNull();
+    expect(provider.startRun).not.toHaveBeenCalled();
+    expect(recordActorStartRequested).not.toHaveBeenCalled();
+    expect(provider.getRun).not.toHaveBeenCalled();
+    expect(provider.listDatasetPage).not.toHaveBeenCalled();
+    expect(persistScrapedRedditPosts).not.toHaveBeenCalled();
+    expect(mockedHandoff).toHaveBeenCalledTimes(1);
+  });
+
+  it("maintains the processing heartbeat while downstream work is underway", async () => {
+    let releaseHandoff: (() => void) | undefined;
+    let releaseHeartbeatWait: (() => void) | undefined;
+    mockedHandoff.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseHandoff = () => resolve({ eligibleCount: 1, handedOffCount: 1 });
+        }),
+    );
+
+    const processPromise = processClaimedScanJob(
+      {
+        ...deps(),
+        sleep: () =>
+          new Promise((resolve) => {
+            releaseHeartbeatWait = resolve;
+          }),
+      },
+      current,
+    );
+
+    await vi.waitFor(() => {
+      expect(releaseHeartbeatWait).toEqual(expect.any(Function));
+    });
+    const heartbeatsBeforeTick = heartbeatScanJob.mock.calls.length;
+    releaseHeartbeatWait?.();
+    await vi.waitFor(() => {
+      expect(heartbeatScanJob.mock.calls.length).toBeGreaterThan(heartbeatsBeforeTick);
+    });
+    releaseHandoff?.();
+    const result = await processPromise;
+
+    expect(result.status).toBe("processing");
+    expect(heartbeatScanJob.mock.calls.length).toBeGreaterThan(heartbeatsBeforeTick);
   });
 });

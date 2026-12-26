@@ -137,7 +137,7 @@ async function persistRunIdentifiers(
   for (let attempt = 1; attempt <= RUN_ID_PERSIST_ATTEMPTS; attempt++) {
     try {
       return await updateJob(deps, job, {
-        status: "actor_running",
+        status: job.status === "processing" ? "processing" : "actor_running",
         apifyRunId: run.runId,
         apifyDatasetId: run.datasetId,
         actorStatus: run.status || job.actorStatus,
@@ -310,22 +310,62 @@ async function handoffPersistedPosts(
   await handoffScanJobPostsToPhase7(deps.client, job);
 }
 
-async function completeSucceeded(
+async function markScanJobProcessing(
   deps: RedditScanWorkerDeps,
   job: ScanJobRow,
 ): Promise<ScanJobRow> {
   return updateJob(deps, job, {
-    status: "succeeded",
-    completedAt: nowDate(deps).toISOString(),
+    status: "processing",
     lastError: null,
     customerMessage: null,
     attemptHistory: replaceAttemptHistory(job, {
-      finishedAt: nowDate(deps).toISOString(),
       actorStatus: job.actorStatus,
       apifyRunId: job.apifyRunId,
       apifyDatasetId: job.apifyDatasetId,
-      outcome: "succeeded",
     }),
+  });
+}
+
+async function heartbeatWhileProcessing(
+  deps: RedditScanWorkerDeps,
+  job: ScanJobRow,
+  work: () => Promise<void>,
+): Promise<ScanJobRow> {
+  let current = await heartbeat(deps, job);
+  const sleep = deps.sleep ?? defaultSleep;
+  let stopped = false;
+  let releaseWait: (() => void) | undefined;
+  const stoppedWait = new Promise<void>((resolve) => {
+    releaseWait = resolve;
+  });
+
+  const ticker = (async () => {
+    while (!stopped) {
+      await Promise.race([sleep(HEARTBEAT_EVERY_MS), stoppedWait]);
+      if (stopped) {
+        return;
+      }
+      current = await heartbeat(deps, current);
+    }
+  })();
+
+  try {
+    await work();
+  } finally {
+    stopped = true;
+    releaseWait?.();
+    await ticker;
+  }
+
+  return current;
+}
+
+async function runDownstreamProcessing(
+  deps: RedditScanWorkerDeps,
+  job: ScanJobRow,
+): Promise<ScanJobRow> {
+  return heartbeatWhileProcessing(deps, job, async () => {
+    await handoffPersistedPosts(deps, job);
   });
 }
 
@@ -416,6 +456,32 @@ export async function processClaimedScanJob(
 
   try {
     while (true) {
+      if (job.status === "processing") {
+        if (!canResumeKnownActorRun(job)) {
+          job = await investigate(
+            deps,
+            job,
+            "A processing scan job is missing its saved Apify Run ID. The job needs investigation.",
+          );
+          return { jobId: job.id, status: job.status };
+        }
+
+        try {
+          job = await runDownstreamProcessing(deps, job);
+        } catch (error) {
+          if (error instanceof ScanJobError && error.code === "lease_lost") {
+            throw error;
+          }
+          const message =
+            error instanceof Error ? error.message : "Phase 7 handoff did not finish.";
+          job = await updateJob(deps, job, {
+            status: "processing",
+            lastError: message,
+          });
+        }
+        return { jobId: job.id, status: job.status };
+      }
+
       if (canResumeKnownActorRun(job)) {
         job = await heartbeat(deps, job);
       } else {
@@ -465,16 +531,19 @@ export async function processClaimedScanJob(
         }
 
         job = await persistDataset(deps, job, terminal.datasetId);
-        job = await completeSucceeded(deps, job);
+        job = await markScanJobProcessing(deps, job);
         try {
-          await handoffPersistedPosts(deps, job);
+          job = await runDownstreamProcessing(deps, job);
         } catch (error) {
+          if (error instanceof ScanJobError && error.code === "lease_lost") {
+            throw error;
+          }
           const message =
             error instanceof Error ? error.message : "Phase 7 handoff did not finish.";
-          console.error(
-            `[reddit-scan-worker] Scan job ${job.id} succeeded, but Phase 7 handoff is still pending:`,
-            message,
-          );
+          job = await updateJob(deps, job, {
+            status: "processing",
+            lastError: message,
+          });
         }
         return { jobId: job.id, status: job.status };
       }
