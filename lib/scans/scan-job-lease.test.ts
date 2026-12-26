@@ -1,11 +1,30 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  isClaimableScanJobStatus,
   isScanJobClaimEligible,
+  isUnfinishedScanJobStatus,
   leaseTokenMatches,
   requiresInvestigationForUnsavedActorStart,
 } from "@/lib/scans/scan-job-lease";
-import type { ScanJobRow } from "@/types/scan-jobs";
+import {
+  SCAN_JOB_CLAIMABLE_STATUSES,
+  SCAN_JOB_TERMINAL_STATUSES,
+  SCAN_JOB_UNFINISHED_STATUSES,
+  type ScanJobRow,
+  type ScanJobStatus,
+} from "@/types/scan-jobs";
+
+const EXISTING_SCAN_JOB_STATUSES: readonly ScanJobStatus[] = [
+  "accepted",
+  "leased",
+  "actor_running",
+  "retrieving",
+  "persisting",
+  "succeeded",
+  "failed",
+  "needs_investigation",
+];
 
 const NOW = new Date("2026-12-23T12:00:00.000Z");
 
@@ -72,6 +91,32 @@ describe("atomic claim eligibility", () => {
     expect(isScanJobClaimEligible(job({ status: "needs_investigation" }), NOW)).toBe(false);
   });
 
+  it("allows an expired processing job to be claimed", () => {
+    expect(
+      isScanJobClaimEligible(
+        job({
+          status: "processing",
+          leaseToken: "lease-1",
+          leaseExpiresAt: "2026-12-23T11:59:59.000Z",
+        }),
+        NOW,
+      ),
+    ).toBe(true);
+  });
+
+  it("does not claim a processing job that still has a live lease", () => {
+    expect(
+      isScanJobClaimEligible(
+        job({
+          status: "processing",
+          leaseToken: "lease-1",
+          leaseExpiresAt: "2026-12-23T12:01:00.000Z",
+        }),
+        NOW,
+      ),
+    ).toBe(false);
+  });
+
   it("does not reclaim a delayed retry before next_attempt_at", () => {
     expect(
       isScanJobClaimEligible(
@@ -109,6 +154,29 @@ describe("lease-token fencing", () => {
         NOW,
       ),
     ).toBe(false);
+  });
+});
+
+describe("scan-job status definitions", () => {
+  it("accepts processing and every previously accepted status", () => {
+    const accepted = new Set<ScanJobStatus>([
+      ...SCAN_JOB_UNFINISHED_STATUSES,
+      ...SCAN_JOB_TERMINAL_STATUSES,
+    ]);
+
+    expect(accepted.has("processing")).toBe(true);
+    for (const status of EXISTING_SCAN_JOB_STATUSES) {
+      expect(accepted.has(status)).toBe(true);
+    }
+  });
+
+  it("treats processing as unfinished and claimable, and keeps succeeded terminal", () => {
+    expect(isUnfinishedScanJobStatus("processing")).toBe(true);
+    expect(isClaimableScanJobStatus("processing")).toBe(true);
+    expect(SCAN_JOB_CLAIMABLE_STATUSES).toContain("processing");
+    expect(SCAN_JOB_TERMINAL_STATUSES).toEqual(["succeeded", "failed"]);
+    expect(isUnfinishedScanJobStatus("succeeded")).toBe(false);
+    expect(isClaimableScanJobStatus("succeeded")).toBe(false);
   });
 });
 

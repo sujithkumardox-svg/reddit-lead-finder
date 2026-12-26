@@ -57,6 +57,7 @@ const SCAN_JOB_STATUSES: readonly ScanJobStatus[] = [
   "actor_running",
   "retrieving",
   "persisting",
+  "processing",
   "succeeded",
   "failed",
   "needs_investigation",

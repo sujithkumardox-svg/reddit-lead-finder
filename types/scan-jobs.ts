@@ -11,6 +11,7 @@ export type ScanJobStatus =
   | "actor_running"
   | "retrieving"
   | "persisting"
+  | "processing"
   | "succeeded"
   | "failed"
   | "needs_investigation";
@@ -25,6 +26,7 @@ export const SCAN_JOB_UNFINISHED_STATUSES: readonly ScanJobStatus[] = [
   "actor_running",
   "retrieving",
   "persisting",
+  "processing",
   "needs_investigation",
 ];
 
@@ -34,6 +36,7 @@ export const SCAN_JOB_CLAIMABLE_STATUSES: readonly ScanJobStatus[] = [
   "actor_running",
   "retrieving",
   "persisting",
+  "processing",
 ];
 
 export const SCAN_JOB_TERMINAL_STATUSES: readonly ScanJobStatus[] = [

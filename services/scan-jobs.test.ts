@@ -180,7 +180,7 @@ function createMemoryClient(seed?: {
       }
 
       if (fn === "claim_scan_job") {
-        const claimable = ["accepted", "leased", "actor_running", "retrieving", "persisting"];
+        const claimable = ["accepted", "leased", "actor_running", "retrieving", "persisting", "processing"];
         const leaseExpired =
           job.lease_token == null ||
           (job.lease_expires_at != null && String(job.lease_expires_at) < now);
@@ -457,6 +457,34 @@ describe("scan job repository", () => {
     });
   });
 
+  it("does not permit a new scan while a job is still processing", async () => {
+    client = createMemoryClient({
+      scanJobs: [acceptedJob({ status: "processing", apify_run_id: "run-1" })],
+    });
+
+    await expect(createInitialScanJob(client, createInput)).rejects.toMatchObject({
+      code: "unfinished_job_exists",
+    });
+  });
+
+  it("keeps project isolation when another project has a processing job", async () => {
+    client = createMemoryClient({
+      projects: [ownedProject(), ownedProject({ id: "project-2" })],
+      scanJobs: [
+        acceptedJob({
+          id: "job-other",
+          project_id: "project-2",
+          status: "processing",
+          apify_run_id: "run-2",
+        }),
+      ],
+    });
+
+    const job = await createInitialScanJob(client, createInput);
+    expect(job.projectId).toBe("project-1");
+    expect(job.status).toBe("accepted");
+  });
+
   it("reports a daily scheduled-slot conflict separately from an unfinished job", async () => {
     client = createMemoryClient({
       scanJobs: [
@@ -547,6 +575,81 @@ describe("scan job repository", () => {
     await expect(
       claimScanJob(client, { jobId: "job-1", leaseOwner: "worker-b" }),
     ).rejects.toBeInstanceOf(ScanJobError);
+  });
+
+  it("reclaims an expired processing job and preserves processing status", async () => {
+    client = createMemoryClient({
+      scanJobs: [
+        acceptedJob({
+          status: "processing",
+          apify_run_id: "run-1",
+          apify_dataset_id: "dataset-1",
+          actor_status: "SUCCEEDED",
+          lease_owner: "worker-a",
+          lease_token: "old-token",
+          lease_expires_at: "2026-12-23T11:50:00.000Z",
+        }),
+      ],
+    });
+
+    const claimed = await claimScanJob(client, {
+      jobId: "job-1",
+      leaseOwner: "worker-b",
+    });
+
+    expect(claimed.status).toBe("processing");
+    expect(claimed.leaseOwner).toBe("worker-b");
+    expect(claimed.leaseToken).not.toBe("old-token");
+    expect(claimed.apifyRunId).toBe("run-1");
+    expect(claimed.completedAt).toBeNull();
+  });
+
+  it("does not claim a processing job that still has a live lease", async () => {
+    client = createMemoryClient({
+      scanJobs: [
+        acceptedJob({
+          status: "processing",
+          apify_run_id: "run-1",
+          lease_owner: "worker-a",
+          lease_token: "live-token",
+          lease_expires_at: "2026-12-23T12:01:00.000Z",
+        }),
+      ],
+    });
+
+    await expect(
+      claimScanJob(client, { jobId: "job-1", leaseOwner: "worker-b" }),
+    ).rejects.toMatchObject({ code: "claim_rejected" });
+  });
+
+  it("does not rewrite a historical succeeded job when reading it", async () => {
+    client = createMemoryClient({
+      scanJobs: [
+        acceptedJob({
+          status: "succeeded",
+          completed_at: MOCK_NOW,
+          apify_run_id: "run-1",
+        }),
+      ],
+    });
+
+    const job = await getScanJobById(client, "job-1");
+    expect(job?.status).toBe("succeeded");
+    expect(job?.completedAt).toBe(MOCK_NOW);
+  });
+
+  it("maps a processing status without treating it as needs_investigation", async () => {
+    client = createMemoryClient({
+      scanJobs: [
+        acceptedJob({
+          status: "processing",
+          apify_run_id: "run-1",
+        }),
+      ],
+    });
+
+    const job = await getScanJobById(client, "job-1");
+    expect(job?.status).toBe("processing");
   });
 
   it("preserves actor_running status when reclaiming a job that already has a Run ID", async () => {
