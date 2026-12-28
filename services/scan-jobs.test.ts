@@ -1,7 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 
+vi.mock("@/services/scan-job-e2e-verification", () => ({
+  initialScanHasDurableE2ESuccess: vi.fn(),
+}));
+
+import { initialScanHasDurableE2ESuccess } from "@/services/scan-job-e2e-verification";
 import {
   ScanJobError,
   claimScanJob,
@@ -13,6 +18,8 @@ import {
   recordActorStartRequested,
   updateScanJobWithLease,
 } from "@/services/scan-jobs";
+
+const mockedDurableE2E = vi.mocked(initialScanHasDurableE2ESuccess);
 
 type Row = Record<string, unknown>;
 
@@ -99,6 +106,11 @@ function createMemoryClient(seed?: {
       },
       maybeSingle: async () => execute(true),
       single: async () => execute(true),
+      order: () => chain,
+      then: (
+        resolve: (value: { data: unknown; error: unknown }) => unknown,
+        reject?: (reason: unknown) => unknown,
+      ) => execute(false).then(resolve, reject),
     };
 
     async function execute(single: boolean) {
@@ -367,6 +379,8 @@ describe("scan job repository", () => {
 
   beforeEach(() => {
     client = createMemoryClient();
+    mockedDurableE2E.mockReset();
+    mockedDurableE2E.mockResolvedValue(true);
     delete process.env.REDDIT_SEARCH_SORT;
     delete process.env.APIFY_INITIAL_SCAN_MAX_COST_USD;
     delete process.env.APIFY_DAILY_SCAN_MAX_COST_USD;
@@ -402,6 +416,15 @@ describe("scan job repository", () => {
   });
 
   it("creates a daily job with day window, five attempts, and the scheduled slot", async () => {
+    client = createMemoryClient({
+      scanJobs: [
+        acceptedJob({
+          status: "succeeded",
+          completed_at: MOCK_NOW,
+        }),
+      ],
+    });
+
     const job = await createDailyScanJob(client, {
       ...createInput,
       scheduledFor: "2026-12-24T00:00:00.000Z",
@@ -485,10 +508,79 @@ describe("scan job repository", () => {
     expect(job.status).toBe("accepted");
   });
 
+  it("rejects a daily job when durable E2E completion cannot be established", async () => {
+    client = createMemoryClient({
+      scanJobs: [
+        acceptedJob({
+          status: "succeeded",
+          completed_at: MOCK_NOW,
+          apify_run_id: "run-1",
+          apify_dataset_id: "dataset-1",
+          actor_status: "SUCCEEDED",
+        }),
+      ],
+    });
+    mockedDurableE2E.mockResolvedValue(false);
+
+    await expect(
+      createDailyScanJob(client, {
+        ...createInput,
+        scheduledFor: "2026-12-24T00:00:00.000Z",
+      }),
+    ).rejects.toMatchObject({ code: "initial_scan_required" });
+  });
+
+  it("rejects a daily job when E2E verification fails", async () => {
+    client = createMemoryClient({
+      scanJobs: [
+        acceptedJob({
+          status: "succeeded",
+          completed_at: MOCK_NOW,
+          apify_run_id: "run-1",
+          apify_dataset_id: "dataset-1",
+          actor_status: "SUCCEEDED",
+        }),
+      ],
+    });
+    mockedDurableE2E.mockRejectedValue(new Error("phase 7 lookup failed"));
+
+    await expect(
+      createDailyScanJob(client, {
+        ...createInput,
+        scheduledFor: "2026-12-24T00:00:00.000Z",
+      }),
+    ).rejects.toThrow(/phase 7 lookup failed/);
+  });
+
+  it("rejects a daily job before the initial scan has succeeded", async () => {
+    client = createMemoryClient({
+      scanJobs: [
+        acceptedJob({
+          status: "processing",
+          apify_run_id: "run-1",
+          actor_status: "SUCCEEDED",
+          posts_persisted: 8,
+        }),
+      ],
+    });
+
+    await expect(
+      createDailyScanJob(client, {
+        ...createInput,
+        scheduledFor: "2026-12-24T00:00:00.000Z",
+      }),
+    ).rejects.toMatchObject({ code: "initial_scan_required" });
+  });
+
   it("reports a daily scheduled-slot conflict separately from an unfinished job", async () => {
     client = createMemoryClient({
       scanJobs: [
         acceptedJob({
+          status: "succeeded",
+          completed_at: MOCK_NOW,
+        }),
+        acceptedJob({
+          id: "job-2",
           scan_kind: "daily",
           status: "succeeded",
           search_time: "day",

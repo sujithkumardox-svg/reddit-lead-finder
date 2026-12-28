@@ -22,8 +22,15 @@ vi.mock("@/services/scan-jobs", async () => {
   };
 });
 
+vi.mock("@/services/scan-job-e2e-verification", () => ({
+  initialScanHasDurableE2ESuccess: vi.fn(),
+}));
+
+import { initialScanHasDurableE2ESuccess } from "@/services/scan-job-e2e-verification";
 import { ScanJobError } from "@/services/scan-jobs";
 import { scheduleDueDailyScans } from "@/services/reddit-scan-scheduler";
+
+const mockedDurableE2E = vi.mocked(initialScanHasDurableE2ESuccess);
 
 function job(overrides: Partial<ScanJobRow> = {}): ScanJobRow {
   return {
@@ -88,6 +95,8 @@ describe("scheduleDueDailyScans", () => {
     createDailyScanJob.mockReset();
     listScanJobsForProject.mockReset();
     listSucceededInitialScanJobs.mockReset();
+    mockedDurableE2E.mockReset();
+    mockedDurableE2E.mockResolvedValue(true);
     createDailyScanJob.mockResolvedValue(job({ scanKind: "daily", status: "accepted" }));
   });
 
@@ -120,6 +129,98 @@ describe("scheduleDueDailyScans", () => {
 
     expect(createDailyScanJob).not.toHaveBeenCalled();
     expect(result.createdJobs).toBe(0);
+  });
+
+  it("does not schedule daily scans while the initial scan is still processing", async () => {
+    listSucceededInitialScanJobs.mockResolvedValue([
+      { projectId: "project-1", userId: "user-1" },
+    ]);
+    listScanJobsForProject.mockResolvedValue([
+      job({
+        status: "processing",
+        actorStatus: "SUCCEEDED",
+        postsPersisted: 12,
+        completedAt: null,
+      }),
+    ]);
+
+    const result = await scheduleDueDailyScans({
+      client: createClient({ id: "project-1", user_id: "user-1", is_active: true }),
+      now: () => new Date("2026-12-25T10:20:00.000Z"),
+    });
+
+    expect(createDailyScanJob).not.toHaveBeenCalled();
+    expect(result.createdJobs).toBe(0);
+  });
+
+  it("does not schedule daily scans while the initial scan needs investigation", async () => {
+    listSucceededInitialScanJobs.mockResolvedValue([
+      { projectId: "project-1", userId: "user-1" },
+    ]);
+    listScanJobsForProject.mockResolvedValue([
+      job({ status: "needs_investigation", completedAt: null }),
+    ]);
+
+    const result = await scheduleDueDailyScans({
+      client: createClient({ id: "project-1", user_id: "user-1", is_active: true }),
+      now: () => new Date("2026-12-25T10:20:00.000Z"),
+    });
+
+    expect(createDailyScanJob).not.toHaveBeenCalled();
+    expect(result.createdJobs).toBe(0);
+  });
+
+  it("does not treat Apify success or persisted posts as initial E2E success", async () => {
+    listSucceededInitialScanJobs.mockResolvedValue([]);
+    listScanJobsForProject.mockResolvedValue([
+      job({
+        status: "processing",
+        actorStatus: "SUCCEEDED",
+        postsPersisted: 25,
+        completedAt: null,
+      }),
+    ]);
+
+    const result = await scheduleDueDailyScans({
+      client: createClient({ id: "project-1", user_id: "user-1", is_active: true }),
+      now: () => new Date("2026-12-25T10:20:00.000Z"),
+    });
+
+    expect(createDailyScanJob).not.toHaveBeenCalled();
+    expect(result.createdJobs).toBe(0);
+  });
+
+  it("does not activate daily scans for a historical succeeded job with incomplete E2E state", async () => {
+    listSucceededInitialScanJobs.mockResolvedValue([
+      { projectId: "project-1", userId: "user-1" },
+    ]);
+    listScanJobsForProject.mockResolvedValue([job()]);
+    mockedDurableE2E.mockResolvedValue(false);
+
+    const result = await scheduleDueDailyScans({
+      client: createClient({ id: "project-1", user_id: "user-1", is_active: true }),
+      now: () => new Date("2026-12-25T10:20:00.000Z"),
+    });
+
+    expect(createDailyScanJob).not.toHaveBeenCalled();
+    expect(result.createdJobs).toBe(0);
+  });
+
+  it("does not activate daily scans when E2E verification fails", async () => {
+    listSucceededInitialScanJobs.mockResolvedValue([
+      { projectId: "project-1", userId: "user-1" },
+    ]);
+    listScanJobsForProject.mockResolvedValue([job()]);
+    mockedDurableE2E.mockRejectedValue(new Error("qualification lookup failed"));
+
+    const result = await scheduleDueDailyScans({
+      client: createClient({ id: "project-1", user_id: "user-1", is_active: true }),
+      now: () => new Date("2026-12-25T10:20:00.000Z"),
+    });
+
+    expect(createDailyScanJob).not.toHaveBeenCalled();
+    expect(result.createdJobs).toBe(0);
+    expect(result.skippedProjects).toBe(1);
   });
 
   it("does not create a duplicate job when the daily slot already exists", async () => {
@@ -164,6 +265,69 @@ describe("scheduleDueDailyScans", () => {
 
     expect(result.createdJobs).toBe(0);
     expect(result.skippedProjects).toBe(1);
+  });
+
+  it("remains idempotent across repeated scheduler executions and restarts", async () => {
+    listSucceededInitialScanJobs.mockResolvedValue([
+      { projectId: "project-1", userId: "user-1" },
+    ]);
+    listScanJobsForProject
+      .mockResolvedValueOnce([job()])
+      .mockResolvedValueOnce([
+        job(),
+        job({
+          id: "job-2",
+          scanKind: "daily",
+          status: "accepted",
+          searchTime: "day",
+          scheduledFor: "2026-12-25T10:20:00.000Z",
+          initiatedAt: "2026-12-25T10:20:00.000Z",
+          maxAttempts: 5,
+        }),
+      ]);
+
+    const first = await scheduleDueDailyScans({
+      client: createClient({ id: "project-1", user_id: "user-1", is_active: true }),
+      now: () => new Date("2026-12-25T10:20:00.000Z"),
+    });
+    const second = await scheduleDueDailyScans({
+      client: createClient({ id: "project-1", user_id: "user-1", is_active: true }),
+      now: () => new Date("2026-12-25T10:20:00.000Z"),
+    });
+
+    expect(first.createdJobs).toBe(1);
+    expect(second.createdJobs).toBe(0);
+    expect(createDailyScanJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not schedule a daily job while an unfinished leased scan still exists", async () => {
+    listSucceededInitialScanJobs.mockResolvedValue([
+      { projectId: "project-1", userId: "user-1" },
+    ]);
+    listScanJobsForProject.mockResolvedValue([
+      job(),
+      job({
+        id: "job-2",
+        scanKind: "daily",
+        status: "leased",
+        searchTime: "day",
+        scheduledFor: "2026-12-25T10:20:00.000Z",
+        initiatedAt: "2026-12-25T10:20:00.000Z",
+        maxAttempts: 5,
+        leaseOwner: "worker-1",
+        leaseToken: "lease-1",
+        leaseExpiresAt: "2026-12-25T10:22:00.000Z",
+        completedAt: null,
+      }),
+    ]);
+
+    const result = await scheduleDueDailyScans({
+      client: createClient({ id: "project-1", user_id: "user-1", is_active: true }),
+      now: () => new Date("2026-12-26T10:20:00.000Z"),
+    });
+
+    expect(createDailyScanJob).not.toHaveBeenCalled();
+    expect(result.createdJobs).toBe(0);
   });
 
   it("does not schedule a daily job for a project owned by another user", async () => {

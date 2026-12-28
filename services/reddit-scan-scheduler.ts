@@ -2,7 +2,11 @@ import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 
-import { resolveDueDailySlot } from "@/lib/scans/scan-job-schedule";
+import {
+  isDailyScanningActive,
+  resolveDueDailySlot,
+} from "@/lib/scans/scan-job-schedule";
+import { initialScanHasDurableE2ESuccess } from "@/services/scan-job-e2e-verification";
 import {
   createDailyScanJob,
   listScanJobsForProject,
@@ -75,6 +79,17 @@ export async function scheduleDueDailyScans(
 
       const jobs = await listScanJobsForProject(deps.client, candidate.projectId);
       const ownedJobs = jobs.filter((job) => job.userId === candidate.userId);
+      if (!isDailyScanningActive(ownedJobs)) {
+        skippedProjects += 1;
+        continue;
+      }
+      const initialJob = ownedJobs.find(
+        (job) => job.scanKind === "initial" && job.status === "succeeded",
+      );
+      if (!initialJob || !(await initialScanHasDurableE2ESuccess(deps.client, initialJob, now))) {
+        skippedProjects += 1;
+        continue;
+      }
       const slot = resolveDueDailySlot(ownedJobs, now);
       if (!slot) {
         skippedProjects += 1;
@@ -94,6 +109,7 @@ export async function scheduleDueDailyScans(
         (error.code === "daily_slot_exists" ||
           error.code === "unfinished_job_exists" ||
           error.code === "needs_investigation" ||
+          error.code === "initial_scan_required" ||
           error.code === "project_not_found")
       ) {
         continue;

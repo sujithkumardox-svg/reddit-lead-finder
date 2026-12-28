@@ -41,6 +41,14 @@ describe("attempt limits", () => {
     expect(canStartAnotherActorAttempt(4, 5)).toBe(true);
     expect(canStartAnotherActorAttempt(5, 5)).toBe(false);
   });
+
+  it("preserves four daily retries after the original attempt", () => {
+    expect(nextActorAttemptDelayMs("daily", 1)).toBe(0);
+    expect(nextActorAttemptDelayMs("daily", 2)).toBe(10 * 60 * 1000);
+    expect(nextActorAttemptDelayMs("daily", 3)).toBe(30 * 60 * 1000);
+    expect(nextActorAttemptDelayMs("daily", 4)).toBe(60 * 60 * 1000);
+    expect(canStartAnotherActorAttempt(5, 5)).toBe(false);
+  });
 });
 
 describe("approved customer-facing failure notices", () => {

@@ -32,6 +32,7 @@ import {
   SCAN_JOB_CLAIMABLE_STATUSES,
   SCAN_JOB_TERMINAL_STATUSES,
 } from "@/types/scan-jobs";
+import { initialScanHasDurableE2ESuccess } from "@/services/scan-job-e2e-verification";
 
 /**
  * Data access layer for `public.scan_jobs`. This is the only module
@@ -75,6 +76,7 @@ export class ScanJobError extends Error {
     | "unfinished_job_exists"
     | "daily_slot_exists"
     | "needs_investigation"
+    | "initial_scan_required"
     | "claim_rejected"
     | "lease_lost"
     | "attempt_limit_reached"
@@ -411,6 +413,32 @@ export async function getUnfinishedScanJob(
   return data ? mapRowToScanJob(data as ScanJobRecord) : null;
 }
 
+async function assertSucceededInitialScan(
+  client: SupabaseClient,
+  projectId: string,
+  userId: string,
+): Promise<void> {
+  const jobs = await listScanJobsForProject(client, projectId);
+  const initial = jobs.find(
+    (job) =>
+      job.userId === userId && job.scanKind === "initial" && job.status === "succeeded",
+  );
+  if (!initial) {
+    throw new ScanJobError(
+      "Daily scans require a succeeded initial scan.",
+      "initial_scan_required",
+    );
+  }
+
+  const e2eComplete = await initialScanHasDurableE2ESuccess(client, initial);
+  if (!e2eComplete) {
+    throw new ScanJobError(
+      "Daily scans require a succeeded initial scan.",
+      "initial_scan_required",
+    );
+  }
+}
+
 async function assertNoUnfinishedScanJob(
   client: SupabaseClient,
   projectId: string,
@@ -618,6 +646,7 @@ export async function createDailyScanJob(
   client: SupabaseClient,
   input: CreateDailyScanJobInput,
 ): Promise<ScanJobRow> {
+  await assertSucceededInitialScan(client, input.projectId, input.userId);
   const kindConfig = dailyScanJobConfig(input.scheduledFor);
   return insertAcceptedScanJob(client, input, kindConfig, kindConfig.scheduledFor as string);
 }

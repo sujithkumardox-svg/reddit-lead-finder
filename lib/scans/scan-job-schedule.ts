@@ -3,8 +3,10 @@ import type { ScanJobRow } from "@/types/scan-jobs";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Daily scanning stays inactive until an initial scan has succeeded.
- * A failed initial job does not activate the daily clock.
+ * Daily scanning stays inactive until an initial scan has reached the
+ * authoritative E2E success state. Apify actor success, raw-post
+ * persistence, `processing`, `failed`, and `needs_investigation` do not
+ * activate the daily clock.
  */
 export function isDailyScanningActive(
   jobs: Array<Pick<ScanJobRow, "scanKind" | "status">>,
