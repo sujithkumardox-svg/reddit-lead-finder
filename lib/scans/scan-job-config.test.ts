@@ -65,4 +65,27 @@ describe("configurable search sort and charge", () => {
     expect(resolveScanMaxChargeUsd("daily", 0.25)).toBe(0.25);
     expect(() => resolveScanMaxChargeUsd("initial", 0)).toThrow(/greater than 0/);
   });
+
+  it("reads initial and daily Apify budget limits from environment variables", () => {
+    const originalInitial = process.env.APIFY_INITIAL_SCAN_MAX_COST_USD;
+    const originalDaily = process.env.APIFY_DAILY_SCAN_MAX_COST_USD;
+    process.env.APIFY_INITIAL_SCAN_MAX_COST_USD = "0.55";
+    process.env.APIFY_DAILY_SCAN_MAX_COST_USD = "0.33";
+
+    try {
+      expect(resolveScanMaxChargeUsd("initial")).toBe(0.55);
+      expect(resolveScanMaxChargeUsd("daily")).toBe(0.33);
+    } finally {
+      if (originalInitial === undefined) {
+        delete process.env.APIFY_INITIAL_SCAN_MAX_COST_USD;
+      } else {
+        process.env.APIFY_INITIAL_SCAN_MAX_COST_USD = originalInitial;
+      }
+      if (originalDaily === undefined) {
+        delete process.env.APIFY_DAILY_SCAN_MAX_COST_USD;
+      } else {
+        process.env.APIFY_DAILY_SCAN_MAX_COST_USD = originalDaily;
+      }
+    }
+  });
 });

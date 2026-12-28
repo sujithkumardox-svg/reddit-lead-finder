@@ -190,6 +190,23 @@ describe("scheduleDueDailyScans", () => {
     expect(result.createdJobs).toBe(0);
   });
 
+  it("activates daily scans when a historical succeeded job has complete durable E2E state", async () => {
+    listSucceededInitialScanJobs.mockResolvedValue([
+      { projectId: "project-1", userId: "user-1" },
+    ]);
+    listScanJobsForProject.mockResolvedValue([job()]);
+    mockedDurableE2E.mockResolvedValue(true);
+
+    const result = await scheduleDueDailyScans({
+      client: createClient({ id: "project-1", user_id: "user-1", is_active: true }),
+      now: () => new Date("2026-12-25T10:20:00.000Z"),
+    });
+
+    expect(mockedDurableE2E).toHaveBeenCalled();
+    expect(createDailyScanJob).toHaveBeenCalledTimes(1);
+    expect(result.createdJobs).toBe(1);
+  });
+
   it("does not activate daily scans for a historical succeeded job with incomplete E2E state", async () => {
     listSucceededInitialScanJobs.mockResolvedValue([
       { projectId: "project-1", userId: "user-1" },

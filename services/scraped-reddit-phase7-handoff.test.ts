@@ -356,6 +356,28 @@ describe("handoffEligibleScrapedPostsToPhase7", () => {
     });
     expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-2" });
   });
+
+  it("does not process another project's posts during project-scoped handoff", async () => {
+    mockedList.mockResolvedValue([
+      eligiblePost({ projectId: "project-1", userId: "user-1", redditItemId: "t3_abc" }),
+    ]);
+
+    await handoffEligibleScrapedPostsToPhase7({} as never, {
+      userId: "user-1",
+      projectId: "project-1",
+    });
+
+    expect(mockedList).toHaveBeenCalledWith({} as never, {
+      projectId: "project-1",
+      userId: "user-1",
+    });
+    expect(mockedPhase7.mock.calls[0][1]).toBe("project-1");
+    expect(mockedPhase7.mock.calls[0][3]).toEqual([
+      expect.objectContaining({ id: "t3_abc" }),
+    ]);
+    expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-1" });
+    expect(mockedPhase9).not.toHaveBeenCalledWith({ projectId: "project-2" });
+  });
 });
 
 describe("recoverPendingScrapedPostHandoffs", () => {
@@ -404,6 +426,43 @@ describe("recoverPendingScrapedPostHandoffs", () => {
     expect(recovered).toBe(2);
     expect(mockedPhase7).toHaveBeenCalledTimes(2);
     expect(mockedPhase9).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers a non-terminal Phase 7 processing record", async () => {
+    mockedRecord.mockResolvedValue({
+      id: "phase7-1",
+      projectId: "project-1",
+      userId: "user-1",
+      redditItemId: "t3_abc",
+      status: "processing",
+      outcome: null,
+      attemptCount: 1,
+      processingStartedAt: "2026-12-24T06:00:00.000Z",
+      lastError: null,
+      lastErrorAt: null,
+      createdAt: "2026-12-24T06:00:00.000Z",
+      updatedAt: "2026-12-24T06:00:00.000Z",
+    });
+    mockedPhase7.mockImplementation(async () => {
+      mockedRecord.mockResolvedValue({
+        id: "phase7-1",
+        projectId: "project-1",
+        userId: "user-1",
+        redditItemId: "t3_abc",
+        status: "completed",
+        outcome: "not_a_lead",
+        attemptCount: 2,
+        processingStartedAt: "2026-12-24T06:00:00.000Z",
+        lastError: null,
+        lastErrorAt: null,
+        createdAt: "2026-12-24T06:00:00.000Z",
+        updatedAt: "2026-12-24T06:00:00.000Z",
+      });
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(1);
+    expect(mockedPhase7).toHaveBeenCalledTimes(1);
+    expect(mockedPhase7.mock.calls[0][1]).toBe("project-1");
   });
 
   it("does not recover posts that already have a completed Phase 7 handoff", async () => {

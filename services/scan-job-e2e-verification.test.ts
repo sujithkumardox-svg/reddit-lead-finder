@@ -207,6 +207,16 @@ describe("initialScanHasDurableE2ESuccess", () => {
     await expect(initialScanHasDurableE2ESuccess({} as never, job())).resolves.toBe(false);
   });
 
+  it("rejects a historical succeeded job when a qualified lead is not persisted", async () => {
+    getPhase7ProcessingRecord.mockResolvedValue(phase7({ outcome: "lead" }));
+    getQualificationQueueRecordForProject.mockResolvedValue(
+      queue({ aiQualified: true, aiScore: 8 }),
+    );
+    hasPersistedLeadForProject.mockResolvedValue(false);
+
+    await expect(initialScanHasDurableE2ESuccess({} as never, job())).resolves.toBe(false);
+  });
+
   it("permits daily activation when durable E2E state is complete", async () => {
     await expect(initialScanHasDurableE2ESuccess({} as never, job())).resolves.toBe(true);
     expect(listEligibleScrapedRedditPosts).toHaveBeenCalledWith({} as never, {

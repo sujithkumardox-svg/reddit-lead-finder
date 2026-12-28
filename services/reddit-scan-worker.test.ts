@@ -61,6 +61,7 @@ import {
   recoverPendingScrapedPostHandoffs,
 } from "@/services/scraped-reddit-phase7-handoff";
 import { completeScanJobIfE2EReady } from "@/services/scan-job-completion";
+import { ScanJobError } from "@/services/scan-jobs";
 import {
   completeOwnedProcessingScanJobs,
   processClaimedScanJob,
@@ -301,6 +302,25 @@ describe("processClaimedScanJob", () => {
       leaseDurationMs: 120000,
       sleep: undefined,
     });
+    expect(
+      updateScanJobWithLease.mock.calls.some(
+        (call) => call[1]?.update?.status === "succeeded",
+      ),
+    ).toBe(false);
+  });
+
+  it("does not mark a scan succeeded from scrape completion alone", async () => {
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(result.status).toBe("processing");
+    expect(current.status).toBe("processing");
+    expect(current.completedAt).toBeNull();
+    expect(mockedComplete).toHaveBeenCalledTimes(1);
+    expect(
+      updateScanJobWithLease.mock.calls.some(
+        (call) => call[1]?.update?.status === "succeeded",
+      ),
+    ).toBe(false);
   });
 
   it("resumes a saved Run ID and Dataset ID without starting another paid run", async () => {
@@ -384,6 +404,39 @@ describe("processClaimedScanJob", () => {
     expect(current.lastError).toMatch(/phase 7 handoff interrupted/);
     expect(mockedHandoff).toHaveBeenCalledTimes(1);
     expect(provider.startRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start another Apify run when Phase 9 qualification fails", async () => {
+    mockedHandoff.mockRejectedValue(new Error("phase 9 qualification interrupted"));
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(result.status).toBe("processing");
+    expect(current.completedAt).toBeNull();
+    expect(provider.startRun).toHaveBeenCalledTimes(1);
+    expect(recordActorStartRequested).toHaveBeenCalledTimes(1);
+    expect(mockedComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start another Apify run when a processing heartbeat loses the lease", async () => {
+    current = job({
+      status: "processing",
+      actorStartRequestedAt: "2026-12-24T05:50:00.000Z",
+      attemptCount: 1,
+      apifyRunId: "run-1",
+      apifyDatasetId: "dataset-1",
+      actorStatus: "SUCCEEDED",
+    });
+    heartbeatScanJob.mockRejectedValue(
+      new ScanJobError("The scan job lease is no longer valid.", "lease_lost"),
+    );
+
+    await expect(processClaimedScanJob(deps(), current)).rejects.toMatchObject({
+      code: "lease_lost",
+    });
+    expect(provider.startRun).not.toHaveBeenCalled();
+    expect(recordActorStartRequested).not.toHaveBeenCalled();
+    expect(mockedHandoff).not.toHaveBeenCalled();
   });
 
   it("retries a FAILED Actor attempt without reusing the failed Run ID", async () => {

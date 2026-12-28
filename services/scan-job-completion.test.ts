@@ -258,8 +258,64 @@ describe("completeScanJobIfE2EReady", () => {
     );
   });
 
+  it("does not succeed a job that is not in processing", async () => {
+    getScanJobById.mockResolvedValue(job({ status: "persisting", completedAt: null }));
+
+    const result = await completeScanJobIfE2EReady({} as never, {
+      jobId: "job-1",
+      leaseToken: "lease-1",
+      now: NOW,
+    });
+
+    expect(result.status).toBe("persisting");
+    expect(updateScanJobWithLease).not.toHaveBeenCalled();
+    expect(heartbeatScanJob).not.toHaveBeenCalled();
+  });
+
+  it("keeps the scan processing when a Phase 7 record is missing", async () => {
+    getPhase7ProcessingRecord.mockResolvedValue(null);
+
+    const result = await completeScanJobIfE2EReady({} as never, {
+      jobId: "job-1",
+      leaseToken: "lease-1",
+      now: NOW,
+    });
+
+    expect(result.status).toBe("processing");
+    expect(updateScanJobWithLease).not.toHaveBeenCalled();
+  });
+
+  it("does not require Phase 9 work for a terminal not_a_lead outcome", async () => {
+    getPhase7ProcessingRecord.mockResolvedValue(phase7({ outcome: "not_a_lead" }));
+
+    const result = await completeScanJobIfE2EReady({} as never, {
+      jobId: "job-1",
+      leaseToken: "lease-1",
+      now: NOW,
+    });
+
+    expect(result.status).toBe("succeeded");
+    expect(getQualificationQueueRecordForProject).not.toHaveBeenCalled();
+  });
+
   it("keeps the scan processing while Phase 7 work is unfinished", async () => {
     getPhase7ProcessingRecord.mockResolvedValue(phase7({ status: "processing", outcome: null }));
+
+    const result = await completeScanJobIfE2EReady({} as never, {
+      jobId: "job-1",
+      leaseToken: "lease-1",
+      now: NOW,
+    });
+
+    expect(result.status).toBe("processing");
+    expect(updateScanJobWithLease).not.toHaveBeenCalled();
+  });
+
+  it("does not treat Phase 9 queue-row existence as completed qualification", async () => {
+    getPhase7ProcessingRecord.mockResolvedValue(phase7({ outcome: "lead" }));
+    getQualificationQueueRecordForProject.mockResolvedValue(
+      queue({ status: "failed", aiQualified: null, aiScore: null, errorMessage: "Gemini request timed out" }),
+    );
 
     const result = await completeScanJobIfE2EReady({} as never, {
       jobId: "job-1",
@@ -380,6 +436,43 @@ describe("completeScanJobIfE2EReady", () => {
     expect(first.status).toBe("succeeded");
     expect(second.status).toBe("succeeded");
     expect(updateScanJobWithLease).toHaveBeenCalledTimes(1);
+  });
+
+  it("prevents concurrent coordinator executions from writing conflicting success", async () => {
+    let successWrites = 0;
+    updateScanJobWithLease.mockImplementation(async (_client, input) => {
+      if (input.update.status === "succeeded") {
+        if (successWrites >= 1) {
+          throw new ScanJobError("The scan job lease is no longer valid.", "lease_lost");
+        }
+        successWrites += 1;
+      }
+      return job({
+        status: "succeeded",
+        completedAt: input.update.completedAt ?? NOW.toISOString(),
+      });
+    });
+
+    const results = await Promise.allSettled([
+      completeScanJobIfE2EReady({} as never, {
+        jobId: "job-1",
+        leaseToken: "lease-1",
+        now: NOW,
+      }),
+      completeScanJobIfE2EReady({} as never, {
+        jobId: "job-1",
+        leaseToken: "lease-1",
+        now: NOW,
+      }),
+    ]);
+
+    const fulfilled = results.filter((result) => result.status === "fulfilled");
+    const rejected = results.filter((result) => result.status === "rejected");
+    expect(fulfilled.length + rejected.length).toBe(2);
+    expect(successWrites).toBe(1);
+    expect(fulfilled.some((result) => result.status === "fulfilled" && result.value.status === "succeeded")).toBe(
+      true,
+    );
   });
 
   it("keeps the scan processing while a Phase 9 failure is still retryable", async () => {
