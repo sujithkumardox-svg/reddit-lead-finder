@@ -192,6 +192,12 @@ describe("initialScanHasDurableE2ESuccess", () => {
     hasPersistedLeadForProject.mockResolvedValue(true);
   });
 
+  it("does not treat historical succeeded status alone as durable E2E success", async () => {
+    getPhase7ProcessingRecord.mockResolvedValue(null);
+
+    await expect(initialScanHasDurableE2ESuccess({} as never, job())).resolves.toBe(false);
+  });
+
   it("rejects a historical succeeded job when Phase 7 is incomplete", async () => {
     getPhase7ProcessingRecord.mockResolvedValue(null);
 

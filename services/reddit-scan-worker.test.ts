@@ -816,4 +816,24 @@ describe("recovery completion", () => {
     expect(mockedHandoff).toHaveBeenCalledTimes(1);
     expect(mockedComplete).toHaveBeenCalled();
   });
+
+  it("recovers historical downstream work without rewriting scan jobs or starting Apify", async () => {
+    listClaimableScanJobIds.mockResolvedValue([]);
+    listProcessingScanJobs.mockResolvedValue([]);
+    mockedRecover.mockResolvedValue(1);
+
+    let loops = 0;
+    await runRedditScanWorkerLoop(deps(), {
+      pollIntervalMs: 1,
+      shouldStop: () => {
+        loops += 1;
+        return loops > 1;
+      },
+    });
+
+    expect(mockedRecover).toHaveBeenCalledTimes(1);
+    expect(provider.startRun).not.toHaveBeenCalled();
+    expect(updateScanJobWithLease).not.toHaveBeenCalled();
+    expect(mockedComplete).not.toHaveBeenCalled();
+  });
 });

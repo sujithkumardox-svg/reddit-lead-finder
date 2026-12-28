@@ -403,6 +403,24 @@ describe("completeScanJobIfE2EReady", () => {
     expect(updateScanJobWithLease).not.toHaveBeenCalled();
   });
 
+  it("does not rewrite a historical succeeded job even when downstream work is incomplete", async () => {
+    getScanJobById.mockResolvedValue(
+      job({ status: "succeeded", completedAt: "2026-12-26T12:00:00.000Z" }),
+    );
+    getPhase7ProcessingRecord.mockResolvedValue(null);
+
+    const result = await completeScanJobIfE2EReady({} as never, {
+      jobId: "job-1",
+      leaseToken: "lease-1",
+      now: NOW,
+    });
+
+    expect(result.status).toBe("succeeded");
+    expect(result.completedAt).toBe("2026-12-26T12:00:00.000Z");
+    expect(updateScanJobWithLease).not.toHaveBeenCalled();
+    expect(heartbeatScanJob).not.toHaveBeenCalled();
+  });
+
   it("does not succeed when scrape persistence never reached an accepted terminal state", async () => {
     getScanJobById.mockResolvedValue(job({ actorStatus: "FAILED" }));
 

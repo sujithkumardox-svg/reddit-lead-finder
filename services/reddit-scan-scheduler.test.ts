@@ -221,6 +221,7 @@ describe("scheduleDueDailyScans", () => {
 
     expect(createDailyScanJob).not.toHaveBeenCalled();
     expect(result.createdJobs).toBe(0);
+    expect(mockedDurableE2E).toHaveBeenCalled();
   });
 
   it("does not activate daily scans when E2E verification fails", async () => {

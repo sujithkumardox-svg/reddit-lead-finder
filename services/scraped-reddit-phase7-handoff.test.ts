@@ -485,6 +485,71 @@ describe("recoverPendingScrapedPostHandoffs", () => {
     expect(mockedPhase7).not.toHaveBeenCalled();
   });
 
+  it("recovers unfinished historical Phase 7 work without depending on scan-job status", async () => {
+    mockedRecord.mockResolvedValue(null);
+    mockedPhase7.mockImplementation(async () => {
+      mockedRecord.mockResolvedValue({
+        id: "phase7-historical",
+        projectId: "project-1",
+        userId: "user-1",
+        redditItemId: "t3_abc",
+        status: "completed",
+        outcome: "not_a_lead",
+        attemptCount: 1,
+        processingStartedAt: "2026-12-24T06:00:00.000Z",
+        lastError: null,
+        lastErrorAt: null,
+        createdAt: "2026-12-24T06:00:00.000Z",
+        updatedAt: "2026-12-24T06:00:00.000Z",
+      });
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(1);
+    expect(mockedPhase7).toHaveBeenCalledTimes(1);
+    expect(mockedPhase7.mock.calls[0][1]).toBe("project-1");
+    expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-1" });
+  });
+
+  it("recovers unfinished historical Phase 9 work while preserving the completed Phase 7 lead", async () => {
+    completedLeadRecord();
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "pending",
+      aiScore: null,
+      aiQualified: null,
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(1);
+    expect(mockedRecord).toHaveBeenCalledWith("project-1", "t3_abc");
+    expect(mockedPhase9).toHaveBeenCalledWith({ projectId: "project-1" });
+  });
+
+  it("does not repeat completed historical AI processing on a later recovery pass", async () => {
+    mockedRecord.mockResolvedValue({
+      id: "phase7-1",
+      projectId: "project-1",
+      userId: "user-1",
+      redditItemId: "t3_abc",
+      status: "completed",
+      outcome: "lead",
+      attemptCount: 1,
+      processingStartedAt: "2026-12-24T06:00:00.000Z",
+      lastError: null,
+      lastErrorAt: null,
+      createdAt: "2026-12-24T06:00:00.000Z",
+      updatedAt: "2026-12-24T06:00:00.000Z",
+    });
+    mockedQueueRecord.mockResolvedValue({
+      ...(await mockedQueueRecord("project-1", "t3_abc"))!,
+      status: "completed",
+    });
+
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(0);
+    await expect(recoverPendingScrapedPostHandoffs({} as never)).resolves.toBe(0);
+    expect(mockedPhase7).not.toHaveBeenCalled();
+    expect(mockedPhase9).not.toHaveBeenCalled();
+  });
+
   it("continues recovery across every eligible page instead of stopping at 100 posts", async () => {
     const firstPage = Array.from({ length: 100 }, (_, index) =>
       eligiblePost({
