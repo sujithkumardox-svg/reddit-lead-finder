@@ -39,6 +39,10 @@ describe("isCompletedScanReadyToNavigate", () => {
     expect(isCompletedScanReadyToNavigate("failed", null, false)).toBe(false);
   });
 
+  it("does not navigate for a scan that needs investigation", () => {
+    expect(isCompletedScanReadyToNavigate("needs_investigation", null, false)).toBe(false);
+  });
+
   it("does not navigate while still scanning or scoring", () => {
     expect(isCompletedScanReadyToNavigate("scanning", null, false)).toBe(false);
     expect(isCompletedScanReadyToNavigate("scoring", null, false)).toBe(false);

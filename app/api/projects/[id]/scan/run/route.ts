@@ -1,29 +1,23 @@
 import { NextResponse } from "next/server";
 
-import { startProjectScanAction } from "@/actions/scans";
+import { scanApiErrorStatus } from "@/lib/scans/scan-api";
+import { proxyStartProjectScan } from "@/lib/scans/scan-api-proxy";
 
 export const runtime = "nodejs";
 
 /**
- * Customer-facing scan start. Creates a durable initial scan job and
- * returns immediately. The independent worker executes the job.
+ * Compatibility route. Forwards the authenticated user token to the
+ * standalone backend API. Does not create scan jobs inside Next.js.
  */
 export async function POST(
   _request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
   const { id: projectId } = await context.params;
-  const result = await startProjectScanAction(projectId);
+  const result = await proxyStartProjectScan(projectId);
 
   if (!result.ok) {
-    const status = result.error.includes("signed in")
-      ? 401
-      : result.error.includes("rate limited")
-        ? 429
-        : result.error === "Project not found."
-          ? 404
-          : 400;
-    return NextResponse.json(result, { status });
+    return NextResponse.json(result, { status: scanApiErrorStatus(result.error) });
   }
 
   return NextResponse.json(result);

@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 
 import { LeadCard } from "@/components/leads/lead-card";
+import { DashboardScanStatus } from "@/components/projects/dashboard-scan-status";
 import { Button } from "@/components/ui/button";
 import { createClient } from "@/lib/supabase/server";
 import { getProjectById } from "@/services/projects";
@@ -62,6 +63,8 @@ export default async function ProjectDashboardPage({
           <Link href={`/projects/${id}/leads`}>View all leads</Link>
         </Button>
       </div>
+
+      <DashboardScanStatus projectId={id} />
 
       <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         {statItems.map((item) => (

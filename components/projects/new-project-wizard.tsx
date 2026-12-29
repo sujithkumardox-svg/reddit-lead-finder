@@ -5,7 +5,11 @@ import { useRouter } from "next/navigation";
 import { CheckCircle, Globe, LoaderCircle, Sparkles } from "lucide-react";
 
 import { analyzeDescriptionAction, analyzeWebsiteAction, confirmWebsiteRedirectAction, createProjectAction, validateWebsiteAction, type AnalyzeWebsiteData } from "@/actions/projects";
-import { getProjectScanStatusAction, startProjectScanAction } from "@/actions/scans";
+import {
+  getProjectScanStatusRequest,
+  isScanApiConfigurationError,
+  startProjectScanRequest,
+} from "@/lib/scans/scan-api-client";
 import { AiOnboardingReview } from "@/components/projects/ai-onboarding-review";
 import { FindingLeadsDialog } from "@/components/projects/finding-leads-dialog";
 import { ProjectSavedDialog } from "@/components/projects/project-saved-dialog";
@@ -13,8 +17,15 @@ import { AuthMessage } from "@/components/shared/auth/auth-message";
 import { BusinessDescriptionField } from "@/components/projects/business-description-field";
 import { EditableListField } from "@/components/projects/editable-list-field";
 import { isCompletedScanReadyToNavigate } from "@/lib/scans/dashboard-navigation";
-import { SCAN_POLL_INTERVAL_MS } from "@/lib/scans/scan-progress";
+import {
+  getProjectDashboardPath,
+  getScanPopupWaitState,
+  isTerminalCustomerScanStage,
+  SCAN_POLL_INTERVAL_MS,
+  type ScanPopupWaitState,
+} from "@/lib/scans/scan-progress";
 import { Button } from "@/components/ui/button";
+import type { ScanJobStatus } from "@/types/scan-jobs";
 import type { ScanProgressStage } from "@/types/sync-logs";
 import {
   Card,
@@ -201,7 +212,11 @@ export function NewProjectWizard() {
   const [startingScan, setStartingScan] = useState(false);
   const [showFindingDialog, setShowFindingDialog] = useState(false);
   const [scanStage, setScanStage] = useState<ScanProgressStage>("scanning");
+  const [scanJobStatus, setScanJobStatus] = useState<ScanJobStatus | null>(null);
+  const [scanWaitState, setScanWaitState] = useState<ScanPopupWaitState>("active");
+  const [scanStartedAt, setScanStartedAt] = useState<number | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [scanServiceUnavailable, setScanServiceUnavailable] = useState(false);
   const [validationStatus, setValidationStatus] = useState<WebsiteValidationStatus>("idle");
   const [faviconUrl, setFaviconUrl] = useState<string | null>(null);
   const [validatedWebsiteUrl, setValidatedWebsiteUrl] = useState<string | null>(null);
@@ -312,8 +327,8 @@ export function NewProjectWizard() {
     if (
       !showFindingDialog ||
       !savedProjectId ||
-      scanStage === "failed" ||
-      scanStage === "completed"
+      scanServiceUnavailable ||
+      isTerminalCustomerScanStage(scanStage)
     ) {
       return;
     }
@@ -330,10 +345,15 @@ export function NewProjectWizard() {
       inFlight = true;
 
       try {
-        const result = await getProjectScanStatusAction(savedProjectId!);
+        const result = await getProjectScanStatusRequest(savedProjectId!);
         if (cancelled || hasNavigated) return;
 
         if (!result.ok) {
+          if (isScanApiConfigurationError(result.error)) {
+            setScanServiceUnavailable(true);
+            setScanError(result.error);
+            return;
+          }
           if (result.retryable) {
             setScanError(result.error);
             return;
@@ -344,7 +364,15 @@ export function NewProjectWizard() {
         }
 
         setScanStage(result.data.stage);
+        setScanJobStatus(result.data.jobStatus);
         setScanError(result.data.errorMessage);
+        setScanWaitState(
+          getScanPopupWaitState({
+            stage: result.data.stage,
+            jobStatus: result.data.jobStatus,
+            elapsedMs: scanStartedAt ? Date.now() - scanStartedAt : 0,
+          }),
+        );
 
         if (result.data.stage === "completed") {
           // Close the scanning/loading dialog immediately once the backend
@@ -385,7 +413,7 @@ export function NewProjectWizard() {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [showFindingDialog, savedProjectId, scanStage, router]);
+  }, [showFindingDialog, savedProjectId, scanStage, scanStartedAt, scanServiceUnavailable, router]);
 
   async function handleAnalyze(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -504,14 +532,25 @@ export function NewProjectWizard() {
     setStartingScan(true);
     setScanError(null);
     setScanStage("scanning");
+    setScanJobStatus(null);
+    setScanWaitState("active");
+    setScanStartedAt(Date.now());
+    setScanServiceUnavailable(false);
 
-    const result = await startProjectScanAction(savedProjectId);
+    const result = await startProjectScanRequest(savedProjectId);
 
     if (!result.ok) {
       setStartingScan(false);
       setShowSavedDialog(false);
       setShowFindingDialog(true);
-      setScanStage("failed");
+      if (isScanApiConfigurationError(result.error)) {
+        setScanServiceUnavailable(true);
+        setScanError(result.error);
+        return;
+      }
+      setScanStage(
+        result.error.includes("closer look") ? "needs_investigation" : "failed",
+      );
       setScanError(result.error);
       return;
     }
@@ -526,6 +565,16 @@ export function NewProjectWizard() {
     setShowSavedDialog(true);
     setScanError(null);
     setScanStage("scanning");
+    setScanJobStatus(null);
+    setScanWaitState("active");
+    setScanStartedAt(null);
+    setScanServiceUnavailable(false);
+  }
+
+  function handleOpenDashboardFromScan() {
+    if (!savedProjectId) return;
+    setShowFindingDialog(false);
+    router.push(getProjectDashboardPath(savedProjectId));
   }
 
   if (step === "input") {
@@ -795,8 +844,12 @@ export function NewProjectWizard() {
       <FindingLeadsDialog
         open={showFindingDialog}
         stage={scanStage}
+        jobStatus={scanJobStatus}
+        waitState={scanWaitState}
         errorMessage={scanError}
+        serviceUnavailable={scanServiceUnavailable}
         onDismissFailed={handleDismissFailedScan}
+        onOpenDashboard={handleOpenDashboardFromScan}
       />
     </div>
   );

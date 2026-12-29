@@ -21,13 +21,16 @@ export type SyncLogRow = {
 };
 
 /**
- * User-facing first-scan progress. Derived from `sync_logs.status` plus
+ * User-facing first-scan progress. Derived from durable `scan_jobs.status`
+ * when a job exists, otherwise from historical `sync_logs.status` plus
  * whether this project has Gemini queue rows created since `started_at`.
  * "scoring" means Gemini qualification ("Scoring leads"), not Phase 8.
+ * "needs_investigation" is a durable job that cannot continue automatically.
  */
 export type ScanProgressStage =
   | "not_started"
   | "scanning"
   | "scoring"
   | "completed"
-  | "failed";
+  | "failed"
+  | "needs_investigation";
