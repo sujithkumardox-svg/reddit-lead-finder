@@ -1,19 +1,23 @@
 "use server";
 
-import { after } from "next/server";
-
-import { getCompletedScanRedirect } from "@/lib/scans/scan-progress";
+import { getCompletedScanRedirect, inferScanStageFromJobStatus } from "@/lib/scans/scan-progress";
 import { createClient } from "@/lib/supabase/server";
 import { resolvePollingUserId, resolveScanAccessToken } from "@/lib/supabase/scan-session";
+import { createWorkerSupabaseClient } from "@/lib/supabase/worker-client";
 import { countProjectQueueRowsSince } from "@/services/gemini-qualification-queue";
+import { countLeadsCreatedSince } from "@/services/reddit-leads";
 import { getProjectScanData } from "@/services/projects";
-import { runProjectScan } from "@/services/scan-orchestrator";
 import {
-  getBlockingRunningScan,
+  createInitialScanJob,
+  getLatestCustomerScanJob,
+  listScanJobsForProject,
+  ScanJobError,
+} from "@/services/scan-jobs";
+import {
   getLatestScan,
   inferScanStage,
-  insertRunningScan,
 } from "@/services/sync-logs";
+import { isUnfinishedScanJobStatus } from "@/lib/scans/scan-job-lease";
 import type { ScanProgressStage } from "@/types/sync-logs";
 
 export type StartProjectScanResult =
@@ -32,10 +36,22 @@ export type ProjectScanStatusResult =
   | { ok: true; data: ProjectScanStatus }
   | { ok: false; error: string; retryable?: boolean };
 
+function customerScanStartError(error: unknown): string {
+  if (error instanceof ScanJobError) {
+    if (error.code === "project_not_found") {
+      return "Project not found.";
+    }
+    if (error.code === "unfinished_job_exists" || error.code === "needs_investigation") {
+      return "A scan is already running for this project.";
+    }
+  }
+  return "The scan could not be started. Please try again.";
+}
+
 /**
- * Authenticated first-scan start. Creates a `sync_logs` running row and
- * schedules `runProjectScan` via `after()` so this action returns
- * immediately. The browser must never wait for Reddit + Gemini.
+ * Authenticated first-scan start. Creates a durable initial `scan_jobs`
+ * row and returns immediately. The independent scan worker claims and
+ * executes the job. This action never runs the Reddit scanning pipeline.
  */
 export async function startProjectScanAction(projectId: string): Promise<StartProjectScanResult> {
   const supabase = await createClient();
@@ -50,30 +66,46 @@ export async function startProjectScanAction(projectId: string): Promise<StartPr
     return { ok: false, error: "Project not found." };
   }
 
-  const running = await getBlockingRunningScan(access.userId, projectId);
-  if (running) {
-    return { ok: false, error: "A scan is already running for this project." };
-  }
+  try {
+    const workerClient = createWorkerSupabaseClient();
+    const jobs = await listScanJobsForProject(workerClient, projectId);
+    const ownedJobs = jobs.filter((job) => job.userId === access.userId);
+    const unfinished = ownedJobs.find((job) => isUnfinishedScanJobStatus(job.status));
+    if (unfinished) {
+      return { ok: true, syncLogId: unfinished.id };
+    }
 
-  const log = await insertRunningScan(access.userId, projectId);
-  const accessToken = access.accessToken;
+    const succeededInitial = ownedJobs.find(
+      (job) => job.scanKind === "initial" && job.status === "succeeded",
+    );
+    if (succeededInitial) {
+      return { ok: true, syncLogId: succeededInitial.id };
+    }
 
-  after(() => {
-    void runProjectScan({
+    const job = await createInitialScanJob(workerClient, {
       userId: access.userId,
       projectId,
-      syncLogId: log.id,
-      accessToken,
     });
-  });
-
-  return { ok: true, syncLogId: log.id };
+    return { ok: true, syncLogId: job.id };
+  } catch (error) {
+    if (error instanceof ScanJobError && error.code === "unfinished_job_exists") {
+      const workerClient = createWorkerSupabaseClient();
+      const jobs = await listScanJobsForProject(workerClient, projectId);
+      const existing = jobs.find(
+        (job) => job.userId === access.userId && isUnfinishedScanJobStatus(job.status),
+      );
+      if (existing) {
+        return { ok: true, syncLogId: existing.id };
+      }
+    }
+    return { ok: false, error: customerScanStartError(error) };
+  }
 }
 
 /**
  * Authenticated scan progress for the "Finding Your Leads" popup.
- * Stages are inferred from `sync_logs` plus Gemini queue rows - no new
- * database enum/column.
+ * Prefers the durable `scan_jobs` lifecycle and falls back to historical
+ * `sync_logs` rows when no scan job exists yet.
  */
 export async function getProjectScanStatusAction(
   projectId: string,
@@ -88,6 +120,29 @@ export async function getProjectScanStatusAction(
   const project = await getProjectScanData(access.userId, projectId);
   if (!project) {
     return { ok: false, error: "Project not found." };
+  }
+
+  const latestJob = await getLatestCustomerScanJob(supabase, access.userId, projectId);
+  if (latestJob) {
+    const stage = inferScanStageFromJobStatus(latestJob.status);
+    const leadsFound =
+      stage === "completed"
+        ? await countLeadsCreatedSince(access.userId, projectId, latestJob.initiatedAt)
+        : 0;
+
+    return {
+      ok: true,
+      data: {
+        stage,
+        syncLogId: latestJob.syncLogId ?? latestJob.id,
+        leadsFound,
+        errorMessage:
+          stage === "failed"
+            ? (latestJob.customerMessage ?? "The scan failed. Please try again.")
+            : null,
+        dashboardPath: getCompletedScanRedirect(projectId, stage),
+      },
+    };
   }
 
   const latest = await getLatestScan(access.userId, projectId);

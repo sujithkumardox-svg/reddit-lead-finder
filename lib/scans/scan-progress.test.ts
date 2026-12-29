@@ -4,6 +4,7 @@ import {
   getCompletedScanRedirect,
   getProjectDashboardPath,
   getScanProgressLabel,
+  inferScanStageFromJobStatus,
 } from "@/lib/scans/scan-progress";
 
 describe("completion redirect behavior", () => {
@@ -19,6 +20,18 @@ describe("completion redirect behavior", () => {
     expect(getCompletedScanRedirect("project-1", "scoring")).toBeNull();
     expect(getCompletedScanRedirect("project-1", "failed")).toBeNull();
     expect(getCompletedScanRedirect("project-1", "not_started")).toBeNull();
+  });
+});
+
+describe("inferScanStageFromJobStatus", () => {
+  it("maps durable job statuses onto the existing first-scan popup stages", () => {
+    expect(inferScanStageFromJobStatus(null)).toBe("not_started");
+    expect(inferScanStageFromJobStatus("accepted")).toBe("scanning");
+    expect(inferScanStageFromJobStatus("persisting")).toBe("scanning");
+    expect(inferScanStageFromJobStatus("processing")).toBe("scoring");
+    expect(inferScanStageFromJobStatus("succeeded")).toBe("completed");
+    expect(inferScanStageFromJobStatus("failed")).toBe("failed");
+    expect(inferScanStageFromJobStatus("needs_investigation")).toBe("failed");
   });
 });
 

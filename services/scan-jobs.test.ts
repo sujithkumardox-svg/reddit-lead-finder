@@ -12,6 +12,7 @@ import {
   claimScanJob,
   createDailyScanJob,
   createInitialScanJob,
+  getLatestCustomerScanJob,
   getScanJobById,
   heartbeatScanJob,
   markScanJobNeedsInvestigation,
@@ -107,6 +108,7 @@ function createMemoryClient(seed?: {
       maybeSingle: async () => execute(true),
       single: async () => execute(true),
       order: () => chain,
+      limit: () => chain,
       then: (
         resolve: (value: { data: unknown; error: unknown }) => unknown,
         reject?: (reason: unknown) => unknown,
@@ -712,6 +714,22 @@ describe("scan job repository", () => {
     await expect(
       claimScanJob(client, { jobId: "job-1", leaseOwner: "worker-b" }),
     ).rejects.toMatchObject({ code: "claim_rejected" });
+  });
+
+  it("reads the latest customer scan job using only customer-visible status fields", async () => {
+    client = createMemoryClient({
+      scanJobs: [
+        acceptedJob({
+          status: "processing",
+          apify_run_id: "run-1",
+        }),
+      ],
+    });
+
+    const latest = await getLatestCustomerScanJob(client, "user-1", "project-1");
+    expect(latest?.id).toBe("job-1");
+    expect(latest?.status).toBe("processing");
+    expect(latest).not.toHaveProperty("leaseToken");
   });
 
   it("does not rewrite a historical succeeded job when reading it", async () => {

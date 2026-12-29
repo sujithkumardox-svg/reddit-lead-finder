@@ -51,6 +51,27 @@ import { initialScanHasDurableE2ESuccess } from "@/services/scan-job-e2e-verific
 export const SCAN_JOB_COLUMNS =
   "id, project_id, user_id, sync_log_id, scan_kind, status, search_time, search_sort, keyword_terms, intent_terms, pain_terms, search_terms, max_charge_usd, scheduled_for, initiated_at, accepted_at, actor_start_requested_at, actor_started_at, completed_at, attempt_count, max_attempts, next_attempt_at, attempt_history, apify_run_id, apify_dataset_id, actor_status, dataset_offset, dataset_items_seen, posts_persisted, held_post_count, lease_owner, lease_token, lease_expires_at, heartbeat_at, last_error, customer_message, created_at, updated_at";
 
+/** Columns granted to authenticated customers. Worker-control fields stay service-role only. */
+export const CUSTOMER_SCAN_JOB_COLUMNS =
+  "id, project_id, user_id, sync_log_id, scan_kind, status, scheduled_for, initiated_at, accepted_at, completed_at, customer_message, created_at, updated_at";
+
+export type CustomerScanJobRow = Pick<
+  ScanJobRow,
+  | "id"
+  | "projectId"
+  | "userId"
+  | "syncLogId"
+  | "scanKind"
+  | "status"
+  | "scheduledFor"
+  | "initiatedAt"
+  | "acceptedAt"
+  | "completedAt"
+  | "customerMessage"
+  | "createdAt"
+  | "updatedAt"
+>;
+
 const SCAN_JOB_KINDS: readonly ScanJobKind[] = ["initial", "daily"];
 const SCAN_JOB_STATUSES: readonly ScanJobStatus[] = [
   "accepted",
@@ -368,6 +389,49 @@ export async function listSucceededInitialScanJobs(
     projects.push({ projectId, userId });
   }
   return projects;
+}
+
+function mapRowToCustomerScanJob(row: ScanJobRecord): CustomerScanJobRow {
+  return {
+    id: row.id as string,
+    projectId: row.project_id as string,
+    userId: row.user_id as string,
+    syncLogId: (row.sync_log_id as string | null) ?? null,
+    scanKind: asKind(row.scan_kind),
+    status: asStatus(row.status),
+    scheduledFor: (row.scheduled_for as string | null) ?? null,
+    initiatedAt: row.initiated_at as string,
+    acceptedAt: row.accepted_at as string,
+    completedAt: (row.completed_at as string | null) ?? null,
+    customerMessage: (row.customer_message as string | null) ?? null,
+    createdAt: row.created_at as string,
+    updatedAt: row.updated_at as string,
+  };
+}
+
+export async function getLatestCustomerScanJob(
+  client: SupabaseClient,
+  userId: string,
+  projectId: string,
+): Promise<CustomerScanJobRow | null> {
+  const { data, error } = await client
+    .from("scan_jobs")
+    .select(CUSTOMER_SCAN_JOB_COLUMNS)
+    .eq("project_id", projectId)
+    .eq("user_id", userId)
+    .order("initiated_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    throwDatabaseError(
+      "getLatestCustomerScanJob Supabase error:",
+      error,
+      "Failed to load scan status.",
+    );
+  }
+
+  return data ? mapRowToCustomerScanJob(data as ScanJobRecord) : null;
 }
 
 export async function listScanJobsForProject(

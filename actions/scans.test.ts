@@ -1,15 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const afterCallbacks: Array<() => void> = [];
-
-vi.mock("next/server", () => ({
-  after: vi.fn((fn: () => void) => {
-    afterCallbacks.push(fn);
-  }),
-}));
-
 vi.mock("@/lib/supabase/server", () => ({
   createClient: vi.fn(),
+}));
+
+vi.mock("@/lib/supabase/worker-client", () => ({
+  createWorkerSupabaseClient: vi.fn(() => ({ role: "service" })),
 }));
 
 vi.mock("@/services/projects", () => ({
@@ -17,11 +13,19 @@ vi.mock("@/services/projects", () => ({
 }));
 
 vi.mock("@/services/sync-logs", () => ({
-  getBlockingRunningScan: vi.fn(),
   getLatestScan: vi.fn(),
   inferScanStage: vi.fn(),
-  insertRunningScan: vi.fn(),
 }));
+
+vi.mock("@/services/scan-jobs", async () => {
+  const actual = await vi.importActual<typeof import("@/services/scan-jobs")>("@/services/scan-jobs");
+  return {
+    ...actual,
+    createInitialScanJob: vi.fn(),
+    getLatestCustomerScanJob: vi.fn(),
+    listScanJobsForProject: vi.fn(),
+  };
+});
 
 vi.mock("@/services/scan-orchestrator", () => ({
   runProjectScan: vi.fn(),
@@ -31,26 +35,36 @@ vi.mock("@/services/gemini-qualification-queue", () => ({
   countProjectQueueRowsSince: vi.fn(),
 }));
 
+vi.mock("@/services/reddit-leads", () => ({
+  countLeadsCreatedSince: vi.fn(),
+}));
+
 import { getProjectScanStatusAction, startProjectScanAction } from "@/actions/scans";
 import { createClient } from "@/lib/supabase/server";
+import { createWorkerSupabaseClient } from "@/lib/supabase/worker-client";
 import { countProjectQueueRowsSince } from "@/services/gemini-qualification-queue";
 import { getProjectScanData } from "@/services/projects";
-import { runProjectScan } from "@/services/scan-orchestrator";
+import { countLeadsCreatedSince } from "@/services/reddit-leads";
 import {
-  getBlockingRunningScan,
-  getLatestScan,
-  inferScanStage,
-  insertRunningScan,
-} from "@/services/sync-logs";
+  createInitialScanJob,
+  getLatestCustomerScanJob,
+  listScanJobsForProject,
+} from "@/services/scan-jobs";
+import { runProjectScan } from "@/services/scan-orchestrator";
+import { getLatestScan, inferScanStage } from "@/services/sync-logs";
+import type { ScanJobRow } from "@/types/scan-jobs";
 
 const mockedCreateClient = vi.mocked(createClient);
+const mockedWorkerClient = vi.mocked(createWorkerSupabaseClient);
 const mockedGetProjectScanData = vi.mocked(getProjectScanData);
-const mockedGetBlocking = vi.mocked(getBlockingRunningScan);
-const mockedInsertRunning = vi.mocked(insertRunningScan);
+const mockedCreateInitial = vi.mocked(createInitialScanJob);
+const mockedListJobs = vi.mocked(listScanJobsForProject);
+const mockedLatestJob = vi.mocked(getLatestCustomerScanJob);
 const mockedRunProjectScan = vi.mocked(runProjectScan);
 const mockedGetLatest = vi.mocked(getLatestScan);
 const mockedInfer = vi.mocked(inferScanStage);
 const mockedCountQueue = vi.mocked(countProjectQueueRowsSince);
+const mockedCountLeads = vi.mocked(countLeadsCreatedSince);
 
 function fakeJwt(sub: string, expSeconds = Math.floor(Date.now() / 1000) + 60 * 60): string {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
@@ -87,9 +101,52 @@ function mockAuth(input?: {
   return { getUser, getSession, accessToken };
 }
 
+function job(overrides: Partial<ScanJobRow> = {}): ScanJobRow {
+  return {
+    id: "job-1",
+    projectId: "project-1",
+    userId: "user-1",
+    syncLogId: null,
+    scanKind: "initial",
+    status: "accepted",
+    searchTime: "week",
+    searchSort: "relevance",
+    keywordTerms: [],
+    intentTerms: [],
+    painTerms: [],
+    searchTerms: [],
+    maxChargeUsd: 0.4,
+    scheduledFor: null,
+    initiatedAt: "2026-12-24T10:20:00.000Z",
+    acceptedAt: "2026-12-24T10:20:00.000Z",
+    actorStartRequestedAt: null,
+    actorStartedAt: null,
+    completedAt: null,
+    attemptCount: 0,
+    maxAttempts: 2,
+    nextAttemptAt: "2026-12-24T10:20:00.000Z",
+    attemptHistory: [],
+    apifyRunId: null,
+    apifyDatasetId: null,
+    actorStatus: null,
+    datasetOffset: 0,
+    datasetItemsSeen: 0,
+    postsPersisted: 0,
+    heldPostCount: 0,
+    leaseOwner: null,
+    leaseToken: null,
+    leaseExpiresAt: null,
+    heartbeatAt: null,
+    lastError: null,
+    customerMessage: null,
+    createdAt: "2026-12-24T10:20:00.000Z",
+    updatedAt: "2026-12-24T10:20:00.000Z",
+    ...overrides,
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
-  afterCallbacks.length = 0;
   mockedGetProjectScanData.mockResolvedValue({
     id: "project-1",
     isActive: true,
@@ -101,68 +158,40 @@ beforeEach(() => {
     competitors: [],
     subreddits: [],
   });
-  mockedGetBlocking.mockResolvedValue(null);
-  mockedInsertRunning.mockResolvedValue({
-    id: "sync-1",
-    projectId: "project-1",
-    userId: "user-1",
-    status: "running",
-    leadsFound: 0,
-    errorMessage: null,
-    startedAt: "2026-08-22T10:00:00.000Z",
-    completedAt: null,
-    createdAt: "2026-08-22T10:00:00.000Z",
-    updatedAt: "2026-08-22T10:00:00.000Z",
-  });
+  mockedListJobs.mockResolvedValue([]);
+  mockedCreateInitial.mockResolvedValue(job());
+  mockedLatestJob.mockResolvedValue(null);
   mockedRunProjectScan.mockResolvedValue(undefined);
+  mockedCountLeads.mockResolvedValue(0);
 });
 
 describe("startProjectScanAction", () => {
-  it("returns immediately with syncLogId and does not await the full scan", async () => {
+  it("creates a durable initial scan job and returns without running the scan pipeline", async () => {
     mockAuth();
 
     const result = await startProjectScanAction("project-1");
 
-    expect(result).toEqual({ ok: true, syncLogId: "sync-1" });
-    expect(mockedInsertRunning).toHaveBeenCalledWith("user-1", "project-1");
+    expect(result).toEqual({ ok: true, syncLogId: "job-1" });
+    expect(mockedCreateInitial).toHaveBeenCalledWith(
+      { role: "service" },
+      { userId: "user-1", projectId: "project-1" },
+    );
     expect(mockedRunProjectScan).not.toHaveBeenCalled();
-    expect(afterCallbacks).toHaveLength(1);
-
-    afterCallbacks[0]();
-    expect(mockedRunProjectScan).toHaveBeenCalledWith({
-      userId: "user-1",
-      projectId: "project-1",
-      syncLogId: "sync-1",
-      accessToken: expect.any(String),
-    });
+    expect(mockedWorkerClient).toHaveBeenCalled();
   });
 
-  it("rejects a second scan while a current scan is running and does not insert another row", async () => {
+  it("returns the existing unfinished job instead of creating a duplicate", async () => {
     mockAuth();
-    mockedGetBlocking.mockResolvedValueOnce({
-      id: "sync-running",
-      projectId: "project-1",
-      userId: "user-1",
-      status: "running",
-      leadsFound: 0,
-      errorMessage: null,
-      startedAt: "2026-08-22T10:00:00.000Z",
-      completedAt: null,
-      createdAt: "2026-08-22T10:00:00.000Z",
-      updatedAt: "2026-08-22T10:00:00.000Z",
-    });
+    mockedListJobs.mockResolvedValue([job({ id: "job-running", status: "processing" })]);
 
     const result = await startProjectScanAction("project-1");
 
-    expect(result).toEqual({
-      ok: false,
-      error: "A scan is already running for this project.",
-    });
-    expect(mockedInsertRunning).not.toHaveBeenCalled();
-    expect(afterCallbacks).toHaveLength(0);
+    expect(result).toEqual({ ok: true, syncLogId: "job-running" });
+    expect(mockedCreateInitial).not.toHaveBeenCalled();
+    expect(mockedRunProjectScan).not.toHaveBeenCalled();
   });
 
-  it("unauthorized user cannot start a scan and no sync_logs row is created", async () => {
+  it("unauthorized user cannot start a scan and no job is created", async () => {
     mockAuth({ user: null });
 
     const result = await startProjectScanAction("project-1");
@@ -172,10 +201,10 @@ describe("startProjectScanAction", () => {
       error: "You must be signed in to start a scan.",
     });
     expect(mockedGetProjectScanData).not.toHaveBeenCalled();
-    expect(mockedInsertRunning).not.toHaveBeenCalled();
+    expect(mockedCreateInitial).not.toHaveBeenCalled();
   });
 
-  it("another user's project cannot start a scan and no sync_logs row is created", async () => {
+  it("another user's project cannot start a scan and no job is created", async () => {
     mockAuth({ user: { id: "user-2" } });
     mockedGetProjectScanData.mockResolvedValueOnce(null);
 
@@ -183,8 +212,7 @@ describe("startProjectScanAction", () => {
 
     expect(result).toEqual({ ok: false, error: "Project not found." });
     expect(mockedGetProjectScanData).toHaveBeenCalledWith("user-2", "project-1");
-    expect(mockedInsertRunning).not.toHaveBeenCalled();
-    expect(afterCallbacks).toHaveLength(0);
+    expect(mockedCreateInitial).not.toHaveBeenCalled();
   });
 
   it("does not start a scan when the access token subject does not match the verified user", async () => {
@@ -196,8 +224,7 @@ describe("startProjectScanAction", () => {
       ok: false,
       error: "You must be signed in to start a scan.",
     });
-    expect(mockedInsertRunning).not.toHaveBeenCalled();
-    expect(afterCallbacks).toHaveLength(0);
+    expect(mockedCreateInitial).not.toHaveBeenCalled();
   });
 
   it("does not retry a permanent auth failure when starting a scan", async () => {
@@ -214,10 +241,10 @@ describe("startProjectScanAction", () => {
       ok: false,
       error: "You must be signed in to start a scan.",
     });
-    expect(mockedInsertRunning).not.toHaveBeenCalled();
+    expect(mockedCreateInitial).not.toHaveBeenCalled();
   });
 
-  it("retries a transient auth 429 once when starting a scan, then starts with the verified token", async () => {
+  it("retries a transient auth 429 once when starting a scan, then creates the durable job", async () => {
     vi.useFakeTimers();
     const getUser = vi
       .fn()
@@ -238,15 +265,88 @@ describe("startProjectScanAction", () => {
 
     expect(getUser).toHaveBeenCalledTimes(2);
     expect(getSession).toHaveBeenCalledTimes(1);
-    expect(result).toEqual({ ok: true, syncLogId: "sync-1" });
-    expect(mockedInsertRunning).toHaveBeenCalledWith("user-1", "project-1");
+    expect(result).toEqual({ ok: true, syncLogId: "job-1" });
+    expect(mockedCreateInitial).toHaveBeenCalled();
+    expect(mockedRunProjectScan).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 });
 
 describe("getProjectScanStatusAction", () => {
-  it("running + empty queue = scanning", async () => {
+  it("maps an accepted durable job to scanning", async () => {
     mockAuth();
+    mockedLatestJob.mockResolvedValueOnce(job({ status: "accepted" }));
+
+    const result = await getProjectScanStatusAction("project-1");
+
+    expect(result).toEqual({
+      ok: true,
+      data: expect.objectContaining({
+        stage: "scanning",
+        dashboardPath: null,
+      }),
+    });
+  });
+
+  it("maps a processing durable job to scoring", async () => {
+    mockAuth();
+    mockedLatestJob.mockResolvedValueOnce(job({ status: "processing" }));
+
+    const result = await getProjectScanStatusAction("project-1");
+
+    expect(result).toEqual({
+      ok: true,
+      data: expect.objectContaining({ stage: "scoring", dashboardPath: null }),
+    });
+  });
+
+  it("maps a succeeded durable job to completed and includes the dashboard redirect path", async () => {
+    mockAuth();
+    mockedLatestJob.mockResolvedValueOnce(
+      job({ status: "succeeded", completedAt: "2026-12-24T10:45:00.000Z" }),
+    );
+    mockedCountLeads.mockResolvedValueOnce(3);
+
+    const result = await getProjectScanStatusAction("project-1");
+
+    expect(result).toEqual({
+      ok: true,
+      data: {
+        stage: "completed",
+        syncLogId: "job-1",
+        leadsFound: 3,
+        errorMessage: null,
+        dashboardPath: "/projects/project-1/dashboard",
+      },
+    });
+  });
+
+  it("maps a failed durable job to failed and does not redirect", async () => {
+    mockAuth();
+    mockedLatestJob.mockResolvedValueOnce(
+      job({
+        status: "failed",
+        customerMessage: "The Reddit scan failed. Please try again.",
+      }),
+    );
+
+    const result = await getProjectScanStatusAction("project-1");
+
+    expect(result).toEqual({
+      ok: true,
+      data: {
+        stage: "failed",
+        syncLogId: "job-1",
+        leadsFound: 0,
+        errorMessage: "The Reddit scan failed. Please try again.",
+        dashboardPath: null,
+      },
+    });
+  });
+
+  it("falls back to historical sync_logs when no scan job exists", async () => {
+    mockAuth();
+    mockedLatestJob.mockResolvedValueOnce(null);
     mockedGetLatest.mockResolvedValueOnce({
       id: "sync-1",
       projectId: "project-1",
@@ -264,141 +364,10 @@ describe("getProjectScanStatusAction", () => {
 
     const result = await getProjectScanStatusAction("project-1");
 
-    expect(mockedCountQueue).toHaveBeenCalledWith("project-1", "2026-08-22T10:00:00.000Z");
-    expect(mockedInfer).toHaveBeenCalledWith({
-      latest: expect.objectContaining({ status: "running" }),
-      hasQueueRowsSinceStart: false,
-    });
+    expect(mockedGetLatest).toHaveBeenCalled();
     expect(result).toEqual({
       ok: true,
-      data: expect.objectContaining({
-        stage: "scanning",
-        dashboardPath: null,
-      }),
-    });
-  });
-
-  it("running + queue rows = scoring", async () => {
-    mockAuth();
-    mockedGetLatest.mockResolvedValueOnce({
-      id: "sync-1",
-      projectId: "project-1",
-      userId: "user-1",
-      status: "running",
-      leadsFound: 0,
-      errorMessage: null,
-      startedAt: "2026-08-22T10:00:00.000Z",
-      completedAt: null,
-      createdAt: "2026-08-22T10:00:00.000Z",
-      updatedAt: "2026-08-22T10:00:00.000Z",
-    });
-    mockedCountQueue.mockResolvedValueOnce(2);
-    mockedInfer.mockReturnValueOnce("scoring");
-
-    const result = await getProjectScanStatusAction("project-1");
-
-    expect(mockedInfer).toHaveBeenCalledWith({
-      latest: expect.objectContaining({ status: "running" }),
-      hasQueueRowsSinceStart: true,
-    });
-    expect(result).toEqual({
-      ok: true,
-      data: expect.objectContaining({ stage: "scoring", dashboardPath: null }),
-    });
-  });
-
-  it("success = completed and includes the dashboard redirect path", async () => {
-    mockAuth();
-    mockedGetLatest.mockResolvedValueOnce({
-      id: "sync-1",
-      projectId: "project-1",
-      userId: "user-1",
-      status: "success",
-      leadsFound: 3,
-      errorMessage: null,
-      startedAt: "2026-08-22T10:00:00.000Z",
-      completedAt: "2026-08-22T10:05:00.000Z",
-      createdAt: "2026-08-22T10:00:00.000Z",
-      updatedAt: "2026-08-22T10:05:00.000Z",
-    });
-    mockedInfer.mockReturnValueOnce("completed");
-
-    const result = await getProjectScanStatusAction("project-1");
-
-    expect(mockedCountQueue).not.toHaveBeenCalled();
-    expect(result).toEqual({
-      ok: true,
-      data: {
-        stage: "completed",
-        syncLogId: "sync-1",
-        leadsFound: 3,
-        errorMessage: null,
-        dashboardPath: "/projects/project-1/dashboard",
-      },
-    });
-  });
-
-  it("success with zero leads = completed and still includes the dashboard redirect path", async () => {
-    mockAuth();
-    mockedGetLatest.mockResolvedValueOnce({
-      id: "sync-1",
-      projectId: "project-1",
-      userId: "user-1",
-      status: "success",
-      leadsFound: 0,
-      errorMessage: null,
-      startedAt: "2026-08-22T10:00:00.000Z",
-      completedAt: "2026-08-22T10:05:00.000Z",
-      createdAt: "2026-08-22T10:00:00.000Z",
-      updatedAt: "2026-08-22T10:05:00.000Z",
-    });
-    mockedInfer.mockReturnValueOnce("completed");
-
-    const result = await getProjectScanStatusAction("project-1");
-
-    // Zero leads must never be treated as an ongoing scan: "completed" and
-    // its dashboard redirect must still be returned exactly as they are
-    // for a non-zero lead count.
-    expect(mockedCountQueue).not.toHaveBeenCalled();
-    expect(result).toEqual({
-      ok: true,
-      data: {
-        stage: "completed",
-        syncLogId: "sync-1",
-        leadsFound: 0,
-        errorMessage: null,
-        dashboardPath: "/projects/project-1/dashboard",
-      },
-    });
-  });
-
-  it("failed = failed and does not redirect", async () => {
-    mockAuth();
-    mockedGetLatest.mockResolvedValueOnce({
-      id: "sync-1",
-      projectId: "project-1",
-      userId: "user-1",
-      status: "failed",
-      leadsFound: 0,
-      errorMessage: "The Reddit scan failed. Please try again.",
-      startedAt: "2026-08-22T10:00:00.000Z",
-      completedAt: "2026-08-22T10:02:00.000Z",
-      createdAt: "2026-08-22T10:00:00.000Z",
-      updatedAt: "2026-08-22T10:02:00.000Z",
-    });
-    mockedInfer.mockReturnValueOnce("failed");
-
-    const result = await getProjectScanStatusAction("project-1");
-
-    expect(result).toEqual({
-      ok: true,
-      data: {
-        stage: "failed",
-        syncLogId: "sync-1",
-        leadsFound: 0,
-        errorMessage: "The Reddit scan failed. Please try again.",
-        dashboardPath: null,
-      },
+      data: expect.objectContaining({ stage: "scanning" }),
     });
   });
 
@@ -409,7 +378,7 @@ describe("getProjectScanStatusAction", () => {
     const result = await getProjectScanStatusAction("project-1");
 
     expect(result).toEqual({ ok: false, error: "Project not found." });
-    expect(mockedGetLatest).not.toHaveBeenCalled();
+    expect(mockedLatestJob).not.toHaveBeenCalled();
   });
 
   it("does not call getUser while polling and still scopes the lookup to the token subject", async () => {

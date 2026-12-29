@@ -252,6 +252,16 @@ describe("processClaimedScanJob", () => {
     now: () => new Date("2026-12-24T06:00:00.000Z"),
   });
 
+  it("claims and executes an accepted initial scan job", async () => {
+    current = job({ status: "accepted", attemptCount: 0, apifyRunId: null });
+
+    const result = await processClaimedScanJob(deps(), current);
+
+    expect(provider.startRun).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe("processing");
+    expect(current.completedAt).toBeNull();
+  });
+
   it("starts one Actor run, persists IDs immediately, and stores every dataset page", async () => {
     const listDatasetPage = vi
       .fn()
