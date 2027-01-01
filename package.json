@@ -8,9 +8,9 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
-    "worker:scan": "node --conditions=react-server ./node_modules/tsx/dist/cli.mjs workers/scan-worker.ts",
-    "scheduler:scan": "node --conditions=react-server ./node_modules/tsx/dist/cli.mjs workers/scan-scheduler.ts",
-    "api:scan": "node --conditions=react-server ./node_modules/tsx/dist/cli.mjs backend/scan-api.ts"
+    "worker:scan": "node --conditions=react-server --import tsx workers/scan-worker.ts",
+    "scheduler:scan": "node --conditions=react-server --import tsx workers/scan-scheduler.ts",
+    "api:scan": "node --conditions=react-server --import tsx backend/scan-api.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.11",
